@@ -1,5 +1,5 @@
 // src/client.rs
-use tcp_udp::{kdf, Packet};
+use tcp_udp::{kdf, Packet, MAX_DATAGRAM_SIZE};
 use tokio::net::UdpSocket;
 use std::io::{self, Write}; // For stdin/stdout interaction
 use hex; // For converting bytes to hex for display
@@ -49,7 +49,7 @@ async fn main() -> std::io::Result<()> {
                 socket.send_to(&packet_to_send.serialize().expect("user message fits in a packet"), server_addr).await?;
                 println!("Packet sent. Waiting for response...");
 
-                let mut buf = [0u8; 1024];
+                let mut buf = [0u8; MAX_DATAGRAM_SIZE];
                 match socket.recv_from(&mut buf).await {
                     Ok((len, _addr)) => {
                         if let Some(response_packet) = Packet::deserialize(&buf[..len]) {

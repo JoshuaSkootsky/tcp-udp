@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 chrono = "0.4"
 
 # Encryption
@@ -13,7 +13,8 @@ argon2 = "0.5" # Password KDF (replaces raw SHA-256)
 rand = { version = "0.8", features = ["getrandom"] }
 rand_chacha = "0.3" # ChaCha20 conditioning for the entropy source
 hex = "0.4"
-sha2 = "0.10" # Commitments, ledger checksums, entropy conditioning
+hkdf = "0.12" # Session key/nonce derivation and entropy conditioning
+sha2 = "0.10" # Commitments, ledger checksums, HKDF
 zeroize = "1.7" # Secure memory wiping for pad material
 
 [[bin]]

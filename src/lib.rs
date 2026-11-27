@@ -1,18 +1,16 @@
-//! Small message-passing toolkit: length-prefixed packet framing plus
-//! AES-256-GCM payload encryption.
+//! Small datagram message toolkit: `[id][payload]` framing plus AES-256-GCM
+//! payload encryption.
 //!
-//! The canonical datagram wire format (used directly over UDP) is:
+//! There is exactly one wire format:
 //!
 //! ```text
 //! [id: u16 BE][payload ...]
 //! ```
 //!
-//! Over stream transports (TCP), [`Packet::send`] prefixes the body with a
-//! `u16` length that counts the id and payload but not the prefix itself:
-//!
-//! ```text
-//! [len: u16 BE][id: u16 BE][payload ...]
-//! ```
+//! and exactly one size cap, [`MAX_DATAGRAM_SIZE`]. There is no stream
+//! framing and no length prefix: a transport that needs framing must add it
+//! above this codec, and a datagram transport gets its length from the socket
+//! boundary.
 
 pub mod entropy;
 pub mod fsutil;
@@ -25,7 +23,9 @@ pub mod padfile;
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
 pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
-pub use otp::{OtpError, Profile, Session};
+pub use otp::{
+    OtpError, Profile, Session, AEAD_ONLY_MAX_PLAINTEXT, OTP_BUCKETS, OTP_MAX_PLAINTEXT,
+};
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
 
@@ -34,16 +34,18 @@ use std::fmt;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Size of each `u16` field (length prefix, packet id) on the wire.
-const U16_SIZE: usize = 2;
+/// Size of the packet id on the wire.
+pub const PACKET_HEADER_LEN: usize = 2;
 
-/// Maximum payload size in bytes.
+/// Maximum serialized datagram size (id + payload).
 ///
-/// The stream framing stores id + payload in a single `u16` length prefix,
-/// so payloads beyond this limit cannot be framed.
-pub const MAX_PACKET_SIZE: usize = u16::MAX as usize - U16_SIZE;
+/// Conservative IPv6-safe value that avoids IP fragmentation. This is the
+/// only size cap in the crate; the demo and the codec share it.
+pub const MAX_DATAGRAM_SIZE: usize = 1200;
+
+/// Maximum payload bytes that fit in a datagram packet.
+pub const MAX_PAYLOAD_SIZE: usize = MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN;
 
 /// AES-GCM nonce length in bytes.
 const NONCE_LEN: usize = 12;
@@ -54,23 +56,9 @@ const TAG_LEN: usize = 16;
 /// Wire-format version for [`EncryptedMessage`].
 const VERSION: u8 = 1;
 
-/// Maximum serialized datagram size (id + payload) for the UDP path.
-///
-/// Conservative IPv6-safe value that avoids IP fragmentation. Stream
-/// transports use [`MAX_PACKET_SIZE`] instead; datagrams get their length
-/// from the socket boundary and must stay small.
-pub const MAX_DATAGRAM_SIZE: usize = 1200;
-
 /// Errors returned when serializing a [`Packet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketError {
-    /// The payload exceeds [`MAX_PACKET_SIZE`] and cannot be framed.
-    PayloadTooLarge {
-        /// The offending payload length.
-        len: usize,
-        /// The maximum accepted payload length.
-        max: usize,
-    },
     /// The serialized packet exceeds [`MAX_DATAGRAM_SIZE`].
     DatagramTooLarge {
         /// The offending serialized length.
@@ -83,9 +71,6 @@ pub enum PacketError {
 impl fmt::Display for PacketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PacketError::PayloadTooLarge { len, max } => {
-                write!(f, "payload of {len} bytes exceeds the {max}-byte packet limit")
-            }
             PacketError::DatagramTooLarge { len, max } => {
                 write!(f, "datagram of {len} bytes exceeds the {max}-byte limit")
             }
@@ -108,80 +93,40 @@ impl Packet {
         Self { payload, id }
     }
 
-    /// Serializes the packet body: `[id (2 bytes)][payload]`.
+    /// Serializes the packet: `[id (2 bytes)][payload]`.
     ///
-    /// This is the wire format for datagram transports. Stream transports
-    /// add the length prefix in [`Packet::send`].
+    /// Fails if the serialized length would exceed [`MAX_DATAGRAM_SIZE`], so
+    /// one packet can never force IP fragmentation.
     pub fn serialize(&self) -> Result<Vec<u8>, PacketError> {
-        if self.payload.len() > MAX_PACKET_SIZE {
-            return Err(PacketError::PayloadTooLarge {
-                len: self.payload.len(),
-                max: MAX_PACKET_SIZE,
+        let total = PACKET_HEADER_LEN
+            .checked_add(self.payload.len())
+            .ok_or(PacketError::DatagramTooLarge {
+                len: usize::MAX,
+                max: MAX_DATAGRAM_SIZE,
+            })?;
+        if total > MAX_DATAGRAM_SIZE {
+            return Err(PacketError::DatagramTooLarge {
+                len: total,
+                max: MAX_DATAGRAM_SIZE,
             });
         }
-        let mut buf = Vec::with_capacity(U16_SIZE * 2 + self.payload.len());
+        let mut buf = Vec::with_capacity(total);
         buf.extend_from_slice(&self.id.to_be_bytes());
         buf.extend_from_slice(&self.payload);
         Ok(buf)
     }
 
-    /// Serializes for a datagram transport, enforcing the smaller
-    /// [`MAX_DATAGRAM_SIZE`] cap so one packet cannot force IP
-    /// fragmentation.
-    pub fn serialize_datagram(&self) -> Result<Vec<u8>, PacketError> {
-        let body = self.serialize()?;
-        if body.len() > MAX_DATAGRAM_SIZE {
-            return Err(PacketError::DatagramTooLarge {
-                len: body.len(),
-                max: MAX_DATAGRAM_SIZE,
-            });
-        }
-        Ok(body)
-    }
-
-    /// Parses a serialized packet body.
+    /// Parses a serialized packet.
+    ///
+    /// Rejects inputs outside the datagram cap so a hostile peer cannot make
+    /// the decoder allocate beyond the one supported wire size.
     pub fn deserialize(data: &[u8]) -> Option<Self> {
-        if data.len() < U16_SIZE {
+        if data.len() < PACKET_HEADER_LEN || data.len() > MAX_DATAGRAM_SIZE {
             return None;
         }
         let id = u16::from_be_bytes([data[0], data[1]]);
-        let payload = data[U16_SIZE..].to_vec();
+        let payload = data[PACKET_HEADER_LEN..].to_vec();
         Some(Self { id, payload })
-    }
-
-    /// Sends the packet over any sink, prefixing a `u16` length that counts
-    /// the id and payload but not the prefix itself. Issues a single write.
-    pub async fn send<S>(&self, stream: &mut S) -> tokio::io::Result<()>
-    where
-        S: AsyncWrite + Unpin,
-    {
-        let body = self
-            .serialize()
-            .map_err(|e| tokio::io::Error::new(tokio::io::ErrorKind::InvalidInput, e))?;
-        let mut frame = Vec::with_capacity(U16_SIZE + body.len());
-        frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&body);
-        stream.write_all(&frame).await
-    }
-
-    /// Receives a packet from any source, consuming the length prefix
-    /// written by [`Packet::send`].
-    pub async fn recv<S>(stream: &mut S) -> tokio::io::Result<Self>
-    where
-        S: AsyncRead + Unpin,
-    {
-        let len = stream.read_u16().await? as usize;
-        if len < U16_SIZE {
-            return Err(tokio::io::Error::new(
-                tokio::io::ErrorKind::InvalidData,
-                "Packet too short",
-            ));
-        }
-
-        let id = stream.read_u16().await?;
-        let mut payload = vec![0u8; len - U16_SIZE];
-        stream.read_exact(&mut payload).await?;
-        Ok(Self { payload, id })
     }
 
     /// Encrypts a payload using AES-256-GCM with a fresh random nonce.
@@ -313,7 +258,6 @@ impl EncryptedMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
 
     const PASSWORD: &str = "correct horse battery staple";
     const PLAINTEXT: &[u8] = b"attack at dawn";
@@ -341,50 +285,30 @@ mod tests {
         assert_eq!(Packet::deserialize(&[0x00]), None);
     }
 
-    #[tokio::test]
-    async fn packet_round_trips_over_stream() {
-        let (mut a, mut b) = duplex(1024);
-        let p = Packet::new(9, b"stream".to_vec());
-        p.send(&mut a).await.unwrap();
-        assert_eq!(Packet::recv(&mut b).await.unwrap(), p);
-    }
-
-    #[tokio::test]
-    async fn recv_rejects_length_prefix_below_two() {
-        let (mut a, mut b) = duplex(64);
-        a.write_u16(1).await.unwrap(); // a length of 1 cannot even hold the id
-        let err = Packet::recv(&mut b).await.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[tokio::test]
-    async fn send_rejects_oversized_payload() {
-        let (mut a, _b) = duplex(64);
-        let p = Packet::new(1, vec![0u8; MAX_PACKET_SIZE + 1]);
-        let err = p.send(&mut a).await.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
     #[test]
     fn serialize_rejects_oversized_payload() {
-        let p = Packet::new(1, vec![0u8; MAX_PACKET_SIZE + 1]);
+        let p = Packet::new(1, vec![0u8; MAX_PAYLOAD_SIZE + 1]);
         assert_eq!(
             p.serialize(),
-            Err(PacketError::PayloadTooLarge {
-                len: MAX_PACKET_SIZE + 1,
-                max: MAX_PACKET_SIZE,
+            Err(PacketError::DatagramTooLarge {
+                len: MAX_DATAGRAM_SIZE + 1,
+                max: MAX_DATAGRAM_SIZE,
             })
         );
     }
 
     #[test]
     fn serialize_accepts_maximum_payload() {
-        let p = Packet::new(1, vec![0u8; MAX_PACKET_SIZE]);
+        let p = Packet::new(1, vec![0u8; MAX_PAYLOAD_SIZE]);
         let bytes = p.serialize().unwrap();
-        assert_eq!(bytes.len(), U16_SIZE + MAX_PACKET_SIZE);
-        // The body is what the stream framing's u16 prefix counts, so at the
-        // maximum payload it must fit u16 exactly.
-        assert_eq!(bytes.len(), u16::MAX as usize);
+        assert_eq!(bytes.len(), MAX_DATAGRAM_SIZE);
+        assert_eq!(Packet::deserialize(&bytes).unwrap(), p);
+    }
+
+    #[test]
+    fn deserialize_rejects_oversized_input() {
+        let bytes = vec![0u8; MAX_DATAGRAM_SIZE + 1];
+        assert_eq!(Packet::deserialize(&bytes), None);
     }
 
     // --- EncryptedMessage --------------------------------------------------
@@ -486,20 +410,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn golden_stream_frame_vector() {
-        // Stream framing: [len: u16 BE][id: u16 BE][payload], where len
-        // counts id + payload but not itself.
-        let (mut a, mut b) = duplex(64);
-        Packet::new(0x0102, vec![0xAA, 0xBB])
-            .send(&mut a)
-            .await
-            .unwrap();
-        let mut raw = [0u8; 6];
-        b.read_exact(&mut raw).await.unwrap();
-        assert_eq!(raw, [0x00, 0x04, 0x01, 0x02, 0xAA, 0xBB]);
-    }
-
     #[test]
     fn golden_encrypted_message_vector() {
         // [version][nonce_len][tag_len][nonce][ciphertext||tag].
@@ -528,24 +438,6 @@ mod tests {
         expected.extend_from_slice(&[0x00; NONCE_LEN]);
         expected.extend_from_slice(&[0x11; 3 + TAG_LEN]);
         assert_eq!(bytes, expected);
-    }
-
-    // --- Datagram cap -------------------------------------------------------
-
-    #[test]
-    fn datagram_cap_rejects_oversized() {
-        let p = Packet::new(1, vec![0u8; MAX_DATAGRAM_SIZE]);
-        assert!(matches!(
-            p.serialize_datagram(),
-            Err(PacketError::DatagramTooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn datagram_cap_accepts_exactly_max() {
-        let p = Packet::new(1, vec![0u8; MAX_DATAGRAM_SIZE - U16_SIZE]);
-        let body = p.serialize_datagram().unwrap();
-        assert_eq!(body.len(), MAX_DATAGRAM_SIZE);
     }
 
     // --- Parser robustness --------------------------------------------------

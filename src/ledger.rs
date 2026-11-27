@@ -9,6 +9,17 @@
 //! hardware monotonic counter; the [`MonotonicCounter`] trait is the
 //! extension point for that. The provided [`FileCounter`] is a
 //! best-effort, file-backed fallback.
+//!
+//! # Accepted limitations
+//!
+//! * **Rollback:** an attacker who restores an older but internally valid
+//!   ledger can replay the pad ranges it has forgotten. Only a hardware
+//!   monotonic counter fixes this.
+//! * **Truncation:** an attacker who drops the final frames leaves no hole
+//!   and no overlap, so "all frames consumed" and "the last frames were
+//!   deleted" look identical. Detecting this needs an explicit
+//!   end-of-stream marker or a frame count bound into the authenticated
+//!   header; neither is implemented here.
 
 use crate::pad::Direction;
 use sha2::{Digest, Sha256};

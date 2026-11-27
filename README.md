@@ -1,6 +1,6 @@
 # tcp-udp
 
-This repository contains a demonstration TCP and UDP packet communication in Rust using `tokio`.
+This repository contains a demonstration UDP packet communication in Rust using `tokio`.
 
 
 ## In Action
@@ -16,7 +16,7 @@ Server view:
 
 ## Overview
 
-The `tcp_udp` crate defines a `Packet` structure that can be serialized and deserialized for network transmission. It provides methods for sending and receiving packets over `tokio::net::TcpStream` and `tokio::net::UdpSocket`.
+The `tcp_udp` crate defines a `Packet` structure that can be serialized and deserialized for datagram transmission. There is one wire format (`[id][payload]`) and one size cap (`MAX_DATAGRAM_SIZE = 1200`); callers pass the serialized bytes to a `tokio::net::UdpSocket`.
 
 The `main.rs` example demonstrates a UDP server that:
 1. Listens for incoming UDP packets.
@@ -27,7 +27,7 @@ The `main.rs` example demonstrates a UDP server that:
 
 ## Project Structure
 
-- `src/lib.rs`: Defines the `Packet` struct and its associated methods for serialization, deserialization, and sending/receiving over TCP/UDP.
+- `src/lib.rs`: Defines the `Packet` struct and its datagram codec plus AES-256-GCM payload encryption.
 - `src/main.rs`: Contains the main application logic, implementing a UDP server.
 - `src/client.rs`: a client for sending encrypted messages (Run with `$ cargo run --bin client`)
 
@@ -40,13 +40,17 @@ The `Packet` struct has the following fields:
 
 ### Serialization and Deserialization
 
-- `serialize()`: Converts a `Packet` into a byte vector. The format is `[id (2 bytes)] + [payload]`.
-- `deserialize()`: Converts a byte slice back into a `Packet`.
+- `serialize()`: Converts a `Packet` into a byte vector. The format is `[id (2 bytes)] + [payload]`. It fails with `PacketError::DatagramTooLarge` if the result would exceed `MAX_DATAGRAM_SIZE`.
+- `deserialize()`: Converts a byte slice back into a `Packet`. Inputs shorter than the 2-byte id or larger than `MAX_DATAGRAM_SIZE` are rejected.
 
 ### Network Operations
 
-- `send(&self, stream: &mut TcpStream)`: Asynchronously sends the packet over a `TcpStream`. The packet is prefixed with its total length (including ID and payload) as a `u16`.
-- `recv(stream: &mut TcpStream)`: Asynchronously receives a packet from a `TcpStream`. It first reads the packet length, then the ID, and finally the payload.
+There are no transport helpers. A datagram transport supplies the frame boundary, so the caller sends the serialized bytes directly:
+
+```rust
+let bytes = packet.serialize()?;
+socket.send_to(&bytes, peer).await?;
+```
 
 ## Getting Started
 

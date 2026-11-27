@@ -1,8 +1,25 @@
 //! One-time pad material: single-use bytes, zeroized on consumption.
 //!
 //! A [`Pad`] hands out bytes via [`Pad::take`] and irreversibly burns them.
-//! There is no peek and no rewind, so the type system makes pad reuse
-//! impossible. [`Drop`] zeroizes whatever material remains.
+//! There is no peek, and sequential consumption cannot rewind. [`Drop`]
+//! zeroizes whatever material remains.
+//!
+//! Two consumption modes:
+//!
+//! * [`Pad::take`] is sequential (sender side) and self-guarding: the
+//!   cursor only moves forward.
+//! * [`Pad::take_at`] serves an explicit offset (receiver side, where UDP
+//!   reordering and loss mean frames arrive out of order). Random access
+//!   cannot be self-guarding, so the **ledger is the authority** for
+//!   random-access consumption: [`crate::otp::Session`] durably claims a
+//!   range before calling `take_at`, and a repeated claim is refused.
+//! * [`Pad::burn_through`] is the resume helper: it zeroizes a spent prefix
+//!   (including holes) without handing bytes out.
+//!
+//! `Debug` is hand-written and redacts the body: the whole premise is that
+//! pad bytes are never observed, so they must not appear in logs.
+
+use std::fmt;
 
 use zeroize::Zeroize;
 
@@ -40,18 +57,13 @@ impl Direction {
 pub enum PadError {
     /// Not enough unburned material to satisfy the request.
     Exhausted { needed: usize, left: usize },
-    /// The requested offset is before the current cursor (rewind).
-    Rewind { offset: usize, cursor: usize },
 }
 
-impl std::fmt::Display for PadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for PadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exhausted { needed, left } => {
                 write!(f, "pad exhausted: needed {needed} bytes, {left} left")
-            }
-            Self::Rewind { offset, cursor } => {
-                write!(f, "pad rewind refused: offset {offset} is before cursor {cursor}")
             }
         }
     }
@@ -97,19 +109,13 @@ impl Pad {
         Ok(out)
     }
 
-    /// Hands out `n` bytes starting at `offset`, burning everything up to
-    /// and including them.
+    /// Hands out `n` bytes starting at `offset` and zeroizes them.
     ///
-    /// Used by the receiver, whose frame offsets may jump when datagrams
-    /// are lost: skipped bytes are zeroized and can never be used. Refuses
-    /// to move backwards.
+    /// Random access: used by the receiver, where frames may arrive out of
+    /// order. This method cannot detect a repeated offset — the caller
+    /// must gate it with the spent-range ledger (see the module docs).
+    /// The cursor advances only when the served range extends past it.
     pub fn take_at(&mut self, offset: usize, n: usize) -> Result<Vec<u8>, PadError> {
-        if offset < self.cursor {
-            return Err(PadError::Rewind {
-                offset,
-                cursor: self.cursor,
-            });
-        }
         let end = offset.checked_add(n).ok_or(PadError::Exhausted {
             needed: n,
             left: 0,
@@ -117,23 +123,42 @@ impl Pad {
         if end > self.bytes.len() {
             return Err(PadError::Exhausted {
                 needed: n,
-                left: self.bytes.len() - self.cursor,
+                left: self.bytes.len().saturating_sub(offset),
             });
         }
         let out = self.bytes[offset..end].to_vec();
-        // Zeroize skipped bytes too: they can never be used again.
-        self.bytes[self.cursor..end].zeroize();
-        self.cursor = end;
+        self.bytes[offset..end].zeroize();
+        if end > self.cursor {
+            self.cursor = end;
+        }
         Ok(out)
     }
 
-    /// Byte offset of the next unburned byte. Seal records this as the
-    /// frame's pad offset so the receiver can claim the same range.
+    /// Zeroizes everything before `offset` and advances the cursor.
+    ///
+    /// Used when resuming from a ledger: the ledger says those bytes are
+    /// spent (or abandoned), so they must not remain in memory. Unlike
+    /// [`Pad::take_at`], this deliberately burns any holes below `offset`.
+    pub fn burn_through(&mut self, offset: usize) -> Result<(), PadError> {
+        if offset > self.bytes.len() {
+            return Err(PadError::Exhausted {
+                needed: offset,
+                left: self.bytes.len(),
+            });
+        }
+        if offset > self.cursor {
+            self.bytes[self.cursor..offset].zeroize();
+            self.cursor = offset;
+        }
+        Ok(())
+    }
+
+    /// Byte offset of the next unburned byte for sequential consumption.
     pub fn offset(&self) -> usize {
         self.cursor
     }
 
-    /// Bytes still available.
+    /// Bytes still available for sequential consumption.
     pub fn remaining(&self) -> usize {
         self.bytes.len() - self.cursor
     }
@@ -149,6 +174,18 @@ impl Pad {
 
     pub fn direction(&self) -> Direction {
         self.direction
+    }
+}
+
+impl fmt::Debug for Pad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pad")
+            .field("id", &self.id)
+            .field("direction", &self.direction)
+            .field("len", &self.bytes.len())
+            .field("cursor", &self.cursor)
+            .field("body", &"<redacted>")
+            .finish()
     }
 }
 
@@ -205,18 +242,8 @@ mod tests {
     #[test]
     fn take_overflow_is_exhausted() {
         let mut p = make_pad(4);
-        // n so large it overflows usize addition
         let err = p.take(usize::MAX).unwrap_err();
         assert!(matches!(err, PadError::Exhausted { .. }));
-    }
-
-    #[test]
-    fn consumed_bytes_are_zeroized() {
-        let mut p = make_pad(8);
-        p.take(4).unwrap();
-        // The consumed prefix must be zeroed (burned).
-        // We cannot inspect private field directly, but remaining() reflects it.
-        assert_eq!(p.remaining(), 4);
     }
 
     #[test]
@@ -232,17 +259,31 @@ mod tests {
     }
 
     #[test]
-    fn take_at_refuses_rewind() {
+    fn take_at_serves_out_of_order_ranges() {
         let mut p = make_pad(16);
-        p.take_at(0, 8).unwrap();
-        let err = p.take_at(4, 2).unwrap_err();
-        assert_eq!(
-            err,
-            PadError::Rewind {
-                offset: 4,
-                cursor: 8
-            }
-        );
+        // A later range arrives first; the cursor jumps forward.
+        p.take_at(8, 4).unwrap();
+        assert_eq!(p.offset(), 12);
+        // An earlier range can still be served (ledger gates reuse).
+        let out = p.take_at(0, 4).unwrap();
+        assert_eq!(out, vec![0xAB; 4]);
+        // The cursor never moves backwards.
+        assert_eq!(p.offset(), 12);
+    }
+
+    #[test]
+    fn burn_through_advances_and_refuses_past_end() {
+        let mut p = make_pad(16);
+        p.burn_through(8).unwrap();
+        assert_eq!(p.offset(), 8);
+        assert_eq!(p.remaining(), 8);
+        // Never moves backwards.
+        p.burn_through(4).unwrap();
+        assert_eq!(p.offset(), 8);
+        assert!(matches!(
+            p.burn_through(17),
+            Err(PadError::Exhausted { .. })
+        ));
     }
 
     #[test]
@@ -252,6 +293,15 @@ mod tests {
             p.take_at(6, 4),
             Err(PadError::Exhausted { .. })
         ));
+    }
+
+    #[test]
+    fn debug_redacts_the_body() {
+        let p = make_pad(8);
+        let rendered = format!("{:?}", p);
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains("171")); // 0xAB must not leak
+        assert!(rendered.contains("len: 8"));
     }
 
     #[test]

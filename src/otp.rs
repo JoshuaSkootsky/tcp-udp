@@ -1,36 +1,73 @@
 //! OTP bolt-on (placement 2): pad-XOR first, AEAD second.
 //!
-//! Confidentiality is information-theoretic: the plaintext is XORed with
-//! single-use pad material before it ever reaches the cipher. Integrity
-//! remains computational — the AES-256-GCM tag is keyed by the session key
-//! (in production, the hybrid-KEM-derived key; in the demo, the Argon2id
-//! output).
+//! # What this actually buys
 //!
-//! The ordering is the whole design:
+//! The wire is `AEAD(pad ⊕ plaintext)`. The AEAD alone already provides
+//! confidentiality; the pad is **defense in depth**, not information-theoretic
+//! secrecy. Concretely:
 //!
-//! 1. Receiver authenticates the frame **before** touching the pad, so a
-//!    forged or corrupted frame consumes zero pad bytes and cannot drain
-//!    the non-renewable pad budget.
-//! 2. Sender burns pad, then **durably claims** the range in the ledger,
-//!    then returns the frame. A crash can never reuse pad material.
-//! 3. `pad_offset`, `seq`, profile and pad id are bound into the AEAD
-//!    associated data, and the receiver enforces a monotonically
-//!    increasing `seq` per session. Tampering with either counter fails
-//!    authentication or replay detection.
+//! * If the AEAD key is compromised but the pad is not, the plaintext stays
+//!   hidden (the attacker sees a one-time-pad mask).
+//! * If both are compromised, the message is lost.
+//! * An attacker who can break AES-256-GCM does not need the pad.
 //!
-//! Frame layout (all integers big-endian):
+//! So this is "AEAD, plus a key-leak hedge that costs one pad bit per
+//! message bit". It is not a one-time pad in the Shannon sense, and the docs
+//! here should never claim otherwise. The finite pad budget is therefore a
+//! first-class protocol quantity: messages are padded to a small fixed set of
+//! buckets so consumption is predictable and independent of plaintext length.
+//!
+//! # Ordering (the security-critical part)
+//!
+//! Sender, for the OTP profile:
+//!
+//! 1. Refuse before touching anything if the pad cannot cover one bucket.
+//! 2. Durably claim the range in the ledger (`claim` fsyncs before it
+//!    returns).
+//! 3. Consume the pad (`take` zeroizes the bytes).
+//! 4. Encrypt and return the frame.
+//!
+//! Receiver:
+//!
+//! 1. Validate the header and length, then **authenticate the AEAD first**.
+//!    A forged or corrupted frame therefore burns zero pad.
+//! 2. Check the sliding replay window over `seq`.
+//! 3. Claim the pad range in the ledger (the authoritative pad-side replay
+//!    check).
+//! 4. Consume the pad with `take_at` (which can serve reordered ranges) and
+//!    decrypt.
+//!
+//! Claim-before-consume means a failed consume fails closed after the range
+//! is already burned, rather than leaking an unbudgeted message.
+//!
+//! # Nonce uniqueness domain
+//!
+//! The nonce is derived with HKDF-SHA256 from a per-session `nonce_key`:
+//!
+//! * **OTP profile:** `nonce = HKDF(nonce_key, pad_offset)`. Each offset is
+//!   claimed exactly once in the ledger, so `(pad_id, offset)` never repeats.
+//!   The nonce domain is therefore the pad, and survives restarts.
+//! * **AEAD-only profile:** `nonce = HKDF(nonce_key, seq)`. The caller must
+//!   keep `seq` strictly increasing for the lifetime of the key (the session
+//!   enforces this on the sender). Phase 3 must derive a fresh AEAD key per
+//!   session; reusing a key across sessions while restarting `seq` at 0 would
+//!   be catastrophic GCM nonce reuse.
+//!
+//! # Frame layout (all integers big-endian)
 //!
 //! ```text
 //! [version: u8][profile: u8][seq: u64][pad_offset: u64]
 //! [plaintext_len: u32][nonce: 12][ciphertext||tag]
 //! ```
 //!
-//! The nonce is random per frame, so nonce uniqueness does not depend on
-//! session lifecycle. The pad id is authenticated but never transmitted.
+//! `plaintext_len` is the real length; the ciphertext covers the padded
+//! bucket length, which is derived from `plaintext_len`. The pad id is
+//! authenticated in the AAD but never transmitted.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use rand::RngCore;
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 use crate::ledger::{Ledger, LedgerError, Range};
 use crate::pad::{Pad, PadError, PadId};
@@ -40,7 +77,26 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 /// version + profile + seq + pad_offset + plaintext_len + nonce.
 const HEADER_LEN: usize = 1 + 1 + 8 + 8 + 4 + NONCE_LEN;
-const AAD_LEN: usize = 1 + 1 + 16 + 8 + 8 + 4;
+/// version + profile + pad_id + offset + seq + plaintext_len + padded_len.
+const AAD_LEN: usize = 1 + 1 + 16 + 8 + 8 + 4 + 4;
+
+/// Largest AEAD-only plaintext whose frame still fits one datagram packet.
+pub const AEAD_ONLY_MAX_PLAINTEXT: usize =
+    crate::MAX_DATAGRAM_SIZE - crate::PACKET_HEADER_LEN - HEADER_LEN - TAG_LEN;
+
+/// Fixed plaintext buckets for the OTP profile.
+///
+/// Every OTP frame consumes exactly one bucket of pad, so pad consumption is
+/// a function of the bucket, not of the attacker-visible message length.
+/// Buckets stay small enough that a full frame fits in
+/// [`crate::MAX_DATAGRAM_SIZE`] once wrapped in a [`crate::Packet`].
+pub const OTP_BUCKETS: [usize; 3] = [64, 256, 1024];
+
+/// Largest plaintext the OTP profile accepts.
+pub const OTP_MAX_PLAINTEXT: usize = OTP_BUCKETS[OTP_BUCKETS.len() - 1];
+
+/// Sliding replay window width, in frames.
+const REPLAY_WINDOW: u64 = 64;
 
 /// Whether a session requires pad material or runs AEAD-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +132,15 @@ pub enum OtpError {
     BadVersion(u8),
     /// Frame profile does not match the session (downgrade attempt).
     ProfileMismatch { expected: Profile, got: Profile },
-    /// Replayed, reordered or rolled-back frame.
+    /// Replayed, reordered outside the window, or rolled-back frame.
     Replay,
     /// AEAD authentication failed (forged or corrupted).
     Auth,
+    /// Not enough unburned pad for this frame. A protocol event: the caller
+    /// should stop sending and renegotiate.
+    Exhausted { needed: usize, remaining: usize },
+    /// Plaintext does not fit the profile's frame budget.
+    TooLarge { len: usize, max: usize },
     /// Pad material problem.
     Pad(PadError),
     /// Ledger problem.
@@ -100,6 +161,12 @@ impl std::fmt::Display for OtpError {
             }
             Self::Replay => write!(f, "replay or rollback detected"),
             Self::Auth => write!(f, "authentication failed"),
+            Self::Exhausted { needed, remaining } => {
+                write!(f, "pad exhausted: frame needs {needed} bytes, {remaining} left")
+            }
+            Self::TooLarge { len, max } => {
+                write!(f, "plaintext of {len} bytes exceeds the {max}-byte limit")
+            }
             Self::Pad(e) => write!(f, "pad error: {e}"),
             Self::Ledger(e) => write!(f, "ledger error: {e}"),
             Self::Mismatch => write!(f, "pad and ledger do not match"),
@@ -110,7 +177,14 @@ impl std::fmt::Display for OtpError {
 
 impl std::error::Error for OtpError {}
 
-fn build_aad(profile: Profile, pad_id: &PadId, offset: u64, seq: u64, len: u32) -> [u8; AAD_LEN] {
+fn build_aad(
+    profile: Profile,
+    pad_id: &PadId,
+    offset: u64,
+    seq: u64,
+    len: u32,
+    padded_len: u32,
+) -> [u8; AAD_LEN] {
     let mut aad = [0u8; AAD_LEN];
     aad[0] = VERSION;
     aad[1] = profile.as_u8();
@@ -118,12 +192,107 @@ fn build_aad(profile: Profile, pad_id: &PadId, offset: u64, seq: u64, len: u32) 
     aad[18..26].copy_from_slice(&offset.to_be_bytes());
     aad[26..34].copy_from_slice(&seq.to_be_bytes());
     aad[34..38].copy_from_slice(&len.to_be_bytes());
+    aad[38..42].copy_from_slice(&padded_len.to_be_bytes());
     aad
 }
 
 fn xor_in_place(buf: &mut [u8], key: &[u8]) {
     for (b, k) in buf.iter_mut().zip(key.iter()) {
         *b ^= *k;
+    }
+}
+
+/// Derives the AEAD key and nonce key for a session.
+///
+/// The salt and info domain-separate the OTP profile (per pad, per
+/// direction) from the AEAD-only profile.
+fn derive_session_keys(
+    master: &[u8; 32],
+    salt: &[u8],
+    info: &[u8],
+) -> ([u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master);
+    let mut okm = [0u8; 64];
+    hk.expand(info, &mut okm)
+        .expect("64 bytes is a valid HKDF-SHA256 output length");
+    let mut aead = [0u8; 32];
+    let mut nonce = [0u8; 32];
+    aead.copy_from_slice(&okm[..32]);
+    nonce.copy_from_slice(&okm[32..]);
+    (aead, nonce)
+}
+
+/// Derives a 96-bit nonce from the session nonce key and a counter.
+///
+/// The counter's uniqueness domain is the caller's responsibility: pad
+/// offset for OTP (ledger-enforced), `seq` for AEAD-only (sender-enforced
+/// monotonicity + a fresh key per session).
+fn derive_nonce(nonce_key: &[u8; 32], counter: u64) -> [u8; NONCE_LEN] {
+    let hk = Hkdf::<Sha256>::from_prk(nonce_key).expect("nonce key is a 32-byte PRK");
+    let mut nonce = [0u8; NONCE_LEN];
+    hk.expand(&counter.to_be_bytes(), &mut nonce)
+        .expect("12 bytes is a valid HKDF-SHA256 output length");
+    nonce
+}
+
+/// Returns the padded length for an OTP plaintext, or `None` if too large.
+fn bucket_len(len: usize) -> Option<usize> {
+    OTP_BUCKETS.iter().copied().find(|&b| len <= b)
+}
+
+/// Sliding anti-replay window (RFC 6479 style 64-bit bitmap).
+///
+/// Accepts frames that arrive out of order within the window, rejects exact
+/// replays and frames older than the window. For the OTP profile the ledger
+/// remains the authoritative pad-side check; this window is a cheap
+/// pre-filter that also covers the AEAD-only profile.
+#[derive(Debug)]
+struct ReplayWindow {
+    max: Option<u64>,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn new() -> Self {
+        Self {
+            max: None,
+            bitmap: 0,
+        }
+    }
+
+    /// Records `seq` and returns `true` if it is fresh, `false` on replay or
+    /// if it is too old for the window.
+    fn accept(&mut self, seq: u64) -> bool {
+        match self.max {
+            None => {
+                self.max = Some(seq);
+                self.bitmap = 1;
+                true
+            }
+            Some(max) if seq > max => {
+                let shift = seq - max;
+                self.bitmap = if shift >= REPLAY_WINDOW {
+                    1
+                } else {
+                    (self.bitmap << shift) | 1
+                };
+                self.max = Some(seq);
+                true
+            }
+            Some(max) => {
+                let age = max - seq;
+                if age >= REPLAY_WINDOW {
+                    return false;
+                }
+                let bit = 1u64 << age;
+                if self.bitmap & bit != 0 {
+                    false
+                } else {
+                    self.bitmap |= bit;
+                    true
+                }
+            }
+        }
     }
 }
 
@@ -135,41 +304,71 @@ pub struct Session {
     pad_id: PadId,
     pad: Option<Pad>,
     ledger: Option<Ledger>,
-    last_seq: Option<u64>,
+    nonce_key: [u8; 32],
+    replay: ReplayWindow,
+    last_seal_seq: Option<u64>,
     failed: bool,
 }
 
 impl Session {
-    /// AEAD-only session (no pad). `key` is the 32-byte session key.
+    /// AEAD-only session (no pad). `key` is the 32-byte session key and must
+    /// not be reused across sessions that restart `seq`.
     pub fn aead_only(key: [u8; 32]) -> Result<Self, OtpError> {
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| OtpError::Malformed("invalid key"))?;
+        let (aead_key, nonce_key) = derive_session_keys(
+            &key,
+            b"tcp-udp aead-only salt v1",
+            b"tcp-udp aead-only session keys v1",
+        );
+        let cipher = Aes256Gcm::new_from_slice(&aead_key)
+            .map_err(|_| OtpError::Malformed("invalid key"))?;
         Ok(Self {
             cipher,
             profile: Profile::AeadOnly,
             pad_id: [0u8; 16],
             pad: None,
             ledger: None,
-            last_seq: None,
+            nonce_key,
+            replay: ReplayWindow::new(),
+            last_seal_seq: None,
             failed: false,
         })
     }
 
     /// OTP-required session. `pad` and `ledger` must describe the same
     /// pad id and direction.
-    pub fn otp(pad: Pad, ledger: Ledger, key: [u8; 32]) -> Result<Self, OtpError> {
+    ///
+    /// The pad is advanced to the ledger's high-water mark, so a session can
+    /// restart against an existing ledger without replaying spent material.
+    pub fn otp(mut pad: Pad, ledger: Ledger, key: [u8; 32]) -> Result<Self, OtpError> {
         if ledger.pad_id() != pad.id() || ledger.direction() != pad.direction() {
             return Err(OtpError::Mismatch);
         }
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| OtpError::Malformed("invalid key"))?;
+        // Resume: burn everything the ledger says is already spent. This
+        // includes holes left by lost frames, which are abandoned rather
+        // than kept for a late arrival after a restart.
+        let high = ledger.high_water();
+        if high > 0 {
+            pad.burn_through(high).map_err(OtpError::Pad)?;
+        }
+        let mut salt = [0u8; 17];
+        salt[..16].copy_from_slice(&pad.id());
+        salt[16] = pad.direction().as_u8();
+        let (aead_key, nonce_key) = derive_session_keys(
+            &key,
+            &salt,
+            b"tcp-udp otp session keys v1",
+        );
+        let cipher = Aes256Gcm::new_from_slice(&aead_key)
+            .map_err(|_| OtpError::Malformed("invalid key"))?;
         Ok(Self {
             cipher,
             profile: Profile::OtpRequired,
             pad_id: pad.id(),
             pad: Some(pad),
             ledger: Some(ledger),
-            last_seq: None,
+            nonce_key,
+            replay: ReplayWindow::new(),
+            last_seal_seq: None,
             failed: false,
         })
     }
@@ -178,12 +377,26 @@ impl Session {
         self.profile
     }
 
-    pub fn last_seq(&self) -> Option<u64> {
-        self.last_seq
+    /// Current pad cursor, if this is an OTP session.
+    pub fn pad_offset(&self) -> Option<usize> {
+        self.pad.as_ref().map(|p| p.offset())
     }
 
     pub fn pad_remaining(&self) -> Option<usize> {
         self.pad.as_ref().map(|p| p.remaining())
+    }
+
+    /// Whether the pad cannot cover even one maximum-size frame.
+    pub fn is_exhausted(&self) -> bool {
+        self.pad
+            .as_ref()
+            .map(|p| p.remaining() < OTP_MAX_PLAINTEXT)
+            .unwrap_or(false)
+    }
+
+    /// Guaranteed number of maximum-size frames the pad can still send.
+    pub fn remaining_frames(&self) -> Option<usize> {
+        self.pad.as_ref().map(|p| p.remaining() / OTP_MAX_PLAINTEXT)
     }
 
     pub fn ledger_ranges(&self) -> Option<&[Range]> {
@@ -194,55 +407,116 @@ impl Session {
         self.failed
     }
 
+    /// Padded length for `plaintext` under this profile, or a size error.
+    fn padded_len(&self, len: usize) -> Result<usize, OtpError> {
+        match self.profile {
+            Profile::OtpRequired => bucket_len(len).ok_or(OtpError::TooLarge {
+                len,
+                max: OTP_MAX_PLAINTEXT,
+            }),
+            Profile::AeadOnly => {
+                if len > AEAD_ONLY_MAX_PLAINTEXT {
+                    Err(OtpError::TooLarge {
+                        len,
+                        max: AEAD_ONLY_MAX_PLAINTEXT,
+                    })
+                } else {
+                    Ok(len)
+                }
+            }
+        }
+    }
+
     /// Seals `plaintext` under `seq`.
     ///
-    /// For the OTP profile the ordering is burn -> durable claim ->
-    /// return. The frame is not handed back until the ledger records the
-    /// pad range, so a caller that transmits on return can never reuse
-    /// pad material after a crash.
+    /// For the OTP profile the ordering is: exhaustion check -> durable
+    /// ledger claim -> pad consume -> return. The frame is not handed back
+    /// until the ledger records the pad range, so a caller that transmits on
+    /// return can never reuse pad material after a crash.
     pub fn seal(&mut self, seq: u64, plaintext: &[u8]) -> Result<Vec<u8>, OtpError> {
         if self.failed {
             return Err(OtpError::SessionFailed);
         }
-        let len = u32::try_from(plaintext.len())
-            .map_err(|_| OtpError::Malformed("message too large"))?;
+        // Sender-side monotonicity keeps AEAD-only nonces unique and makes
+        // the OTP `seq` field meaningful. The pad offset, not `seq`, is the
+        // OTP replay authority on the wire.
+        if let Some(last) = self.last_seal_seq {
+            if seq <= last {
+                return Err(OtpError::Replay);
+            }
+        }
+
+        let len = plaintext.len();
+        let padded_len = self.padded_len(len)?;
+        let len_u32 = u32::try_from(len).map_err(|_| OtpError::Malformed("message too large"))?;
+        let padded_u32 =
+            u32::try_from(padded_len).map_err(|_| OtpError::Malformed("message too large"))?;
 
         let (offset, masked) = match self.profile {
             Profile::OtpRequired => {
-                let (offset, pad_bytes) = {
-                    let pad = self
-                        .pad
-                        .as_mut()
-                        .ok_or(OtpError::Malformed("OTP session missing pad"))?;
-                    let offset = pad.offset();
-                    match pad.take(plaintext.len()) {
-                        Ok(bytes) => (offset, bytes),
-                        Err(e) => {
-                            self.failed = true;
-                            return Err(OtpError::Pad(e));
-                        }
-                    }
-                };
-
-                let ledger = self
-                    .ledger
-                    .as_mut()
-                    .ok_or(OtpError::Malformed("OTP session missing ledger"))?;
-                if let Err(e) = ledger.claim(offset, plaintext.len()) {
-                    self.failed = true;
-                    return Err(OtpError::Ledger(e));
+                // 1. Exhaustion is a protocol event, checked before anything
+                //    is spent or persisted.
+                let remaining = self
+                    .pad
+                    .as_ref()
+                    .ok_or(OtpError::Malformed("OTP session missing pad"))?
+                    .remaining();
+                if remaining < padded_len {
+                    return Err(OtpError::Exhausted {
+                        needed: padded_len,
+                        remaining,
+                    });
                 }
+                let offset = self
+                    .pad
+                    .as_ref()
+                    .expect("checked above")
+                    .offset();
 
-                let mut masked = plaintext.to_vec();
+                // 2. Durable claim before consumption.
+                self.ledger
+                    .as_mut()
+                    .ok_or(OtpError::Malformed("OTP session missing ledger"))?
+                    .claim(offset, padded_len)
+                    .map_err(|e| {
+                        self.failed = true;
+                        OtpError::Ledger(e)
+                    })?;
+
+                // 3. Consume the pad. A failure here fails closed: the range
+                //    is already burned and will never be reused.
+                let pad_bytes = self
+                    .pad
+                    .as_mut()
+                    .ok_or(OtpError::Malformed("OTP session missing pad"))?
+                    .take(padded_len)
+                    .map_err(|e| {
+                        self.failed = true;
+                        OtpError::Pad(e)
+                    })?;
+
+                let mut masked = vec![0u8; padded_len];
+                masked[..len].copy_from_slice(plaintext);
                 xor_in_place(&mut masked, &pad_bytes);
                 (offset as u64, masked)
             }
             Profile::AeadOnly => (0, plaintext.to_vec()),
         };
 
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let aad = build_aad(self.profile, &self.pad_id, offset, seq, len);
+        // OTP nonces are scoped to the pad offset (never reused); AEAD-only
+        // nonces are scoped to seq (sender monotonicity enforced above).
+        let nonce = match self.profile {
+            Profile::OtpRequired => derive_nonce(&self.nonce_key, offset),
+            Profile::AeadOnly => derive_nonce(&self.nonce_key, seq),
+        };
+        let aad = build_aad(
+            self.profile,
+            &self.pad_id,
+            offset,
+            seq,
+            len_u32,
+            padded_u32,
+        );
         let ct = self
             .cipher
             .encrypt(
@@ -259,17 +533,19 @@ impl Session {
         frame.push(self.profile.as_u8());
         frame.extend_from_slice(&seq.to_be_bytes());
         frame.extend_from_slice(&offset.to_be_bytes());
-        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&len_u32.to_be_bytes());
         frame.extend_from_slice(&nonce);
         frame.extend_from_slice(&ct);
+
+        self.last_seal_seq = Some(seq);
         Ok(frame)
     }
 
     /// Opens a sealed frame.
     ///
     /// AEAD verification happens before any pad byte is touched, so forged
-    /// frames burn zero pad. Replay is rejected by the monotonic `seq`
-    /// check and again by the ledger's spent-range check.
+    /// frames burn zero pad. Replay is rejected by the sliding window and
+    /// again by the ledger's spent-range check.
     pub fn open(&mut self, frame: &[u8]) -> Result<Vec<u8>, OtpError> {
         if self.failed {
             return Err(OtpError::SessionFailed);
@@ -292,13 +568,28 @@ impl Session {
         let seq = u64::from_be_bytes(frame[2..10].try_into().unwrap());
         let offset = u64::from_be_bytes(frame[10..18].try_into().unwrap());
         let len = u32::from_be_bytes(frame[18..22].try_into().unwrap());
-        if frame.len() != HEADER_LEN + len as usize + TAG_LEN {
+        let len_usize =
+            usize::try_from(len).map_err(|_| OtpError::Malformed("length overflow"))?;
+
+        let padded_len = match profile {
+            Profile::OtpRequired => {
+                bucket_len(len_usize).ok_or(OtpError::Malformed("plaintext length exceeds OTP budget"))?
+            }
+            Profile::AeadOnly => len_usize,
+        };
+        let expected = HEADER_LEN
+            .checked_add(padded_len)
+            .and_then(|n| n.checked_add(TAG_LEN))
+            .ok_or(OtpError::Malformed("length overflow"))?;
+        if frame.len() != expected {
             return Err(OtpError::Malformed("length mismatch"));
         }
 
         let nonce = &frame[22..22 + NONCE_LEN];
         let ct = &frame[22 + NONCE_LEN..];
-        let aad = build_aad(profile, &self.pad_id, offset, seq, len);
+        let padded_u32 = u32::try_from(padded_len)
+            .map_err(|_| OtpError::Malformed("length overflow"))?;
+        let aad = build_aad(profile, &self.pad_id, offset, seq, len, padded_u32);
 
         // 1. Authenticate first. A forged frame consumes zero pad.
         let mut masked = self
@@ -306,11 +597,9 @@ impl Session {
             .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
             .map_err(|_| OtpError::Auth)?;
 
-        // 2. Monotonic index: kills replay and rollback of captured frames.
-        if let Some(last) = self.last_seq {
-            if seq <= last {
-                return Err(OtpError::Replay);
-            }
+        // 2. Sliding replay window over seq (allows UDP reordering).
+        if !self.replay.accept(seq) {
+            return Err(OtpError::Replay);
         }
 
         match profile {
@@ -318,14 +607,14 @@ impl Session {
                 let offset_usize = usize::try_from(offset)
                     .map_err(|_| OtpError::Malformed("pad offset overflow"))?;
 
-                // 3. Claim the spent range; the ledger is the second
-                //    replay detector.
+                // 3. Claim the spent range before consuming it. The ledger is
+                //    the authoritative pad-side replay check.
                 {
                     let ledger = self
                         .ledger
                         .as_mut()
                         .ok_or(OtpError::Malformed("OTP session missing ledger"))?;
-                    if let Err(e) = ledger.claim(offset_usize, masked.len()) {
+                    if let Err(e) = ledger.claim(offset_usize, padded_len) {
                         return match e {
                             LedgerError::Overlap { .. } => Err(OtpError::Replay),
                             other => {
@@ -336,26 +625,22 @@ impl Session {
                     }
                 }
 
-                // 4. Burn the pad range (skipping lost frames' holes).
-                let pad_bytes = {
-                    let pad = self
-                        .pad
-                        .as_mut()
-                        .ok_or(OtpError::Malformed("OTP session missing pad"))?;
-                    match pad.take_at(offset_usize, masked.len()) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            self.failed = true;
-                            return Err(OtpError::Pad(e));
-                        }
-                    }
-                };
+                // 4. Burn the pad range (take_at can serve reordered ranges).
+                let pad_bytes = self
+                    .pad
+                    .as_mut()
+                    .ok_or(OtpError::Malformed("OTP session missing pad"))?
+                    .take_at(offset_usize, padded_len)
+                    .map_err(|e| {
+                        self.failed = true;
+                        OtpError::Pad(e)
+                    })?;
                 xor_in_place(&mut masked, &pad_bytes);
+                masked.truncate(len_usize);
             }
             Profile::AeadOnly => {}
         }
 
-        self.last_seq = Some(seq);
         Ok(masked)
     }
 }
@@ -380,8 +665,8 @@ mod tests {
     }
 
     fn pair(tag: &str) -> (Session, Session) {
-        let tx = Session::otp(test_pad(256), test_ledger(&format!("{tag}_tx")), KEY).unwrap();
-        let rx = Session::otp(test_pad(256), test_ledger(&format!("{tag}_rx")), KEY).unwrap();
+        let tx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_tx")), KEY).unwrap();
+        let rx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_rx")), KEY).unwrap();
         (tx, rx)
     }
 
@@ -409,7 +694,16 @@ mod tests {
         assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()), 42);
         assert_eq!(u64::from_be_bytes(frame[10..18].try_into().unwrap()), 0);
         assert_eq!(u32::from_be_bytes(frame[18..22].try_into().unwrap()), 3);
-        assert_eq!(frame.len(), HEADER_LEN + 3 + TAG_LEN);
+        // Three plaintext bytes consume one 64-byte bucket.
+        assert_eq!(frame.len(), HEADER_LEN + OTP_BUCKETS[0] + TAG_LEN);
+    }
+
+    #[test]
+    fn buckets_hide_plaintext_length() {
+        let (mut tx, _rx) = pair("bucket");
+        let short = tx.seal(1, b"a").unwrap();
+        let long = tx.seal(2, &[b'a'; OTP_BUCKETS[0]]).unwrap();
+        assert_eq!(short.len(), long.len());
     }
 
     #[test]
@@ -437,6 +731,16 @@ mod tests {
     }
 
     #[test]
+    fn tampered_offset_fails_auth() {
+        let (mut tx, mut rx) = pair("off_tamper");
+        let mut frame = tx.seal(1, b"payload").unwrap();
+        frame[10] ^= 0x01; // offset drives the nonce and is bound into the AAD
+        let before = rx.pad_remaining().unwrap();
+        assert!(matches!(rx.open(&frame), Err(OtpError::Auth)));
+        assert_eq!(rx.pad_remaining().unwrap(), before);
+    }
+
+    #[test]
     fn replay_is_rejected_and_burns_nothing() {
         let (mut tx, mut rx) = pair("replay");
         let frame = tx.seal(1, b"payload").unwrap();
@@ -448,25 +752,41 @@ mod tests {
     }
 
     #[test]
-    fn seq_regression_is_replay() {
-        let (mut tx, mut rx) = pair("regress");
-        let f2 = tx.seal(2, b"two").unwrap();
-        let f1 = tx.seal(1, b"one").unwrap();
-        rx.open(&f2).unwrap();
-        assert!(matches!(rx.open(&f1), Err(OtpError::Replay)));
+    fn reordered_frames_are_accepted_within_the_window() {
+        let (mut tx, mut rx) = pair("reorder");
+        let f1 = tx.seal(1, b"one").unwrap(); // offset 0
+        let f2 = tx.seal(2, b"two").unwrap(); // offset 64
+        // UDP reorders: the later frame arrives first.
+        assert_eq!(rx.open(&f2).unwrap(), b"two");
+        // The earlier frame is still fresh and its pad range is unclaimed.
+        assert_eq!(rx.open(&f1).unwrap(), b"one");
+    }
+
+    #[test]
+    fn replay_window_rejects_frames_older_than_the_window() {
+        let mut tx = Session::aead_only(KEY).unwrap();
+        let mut rx = Session::aead_only(KEY).unwrap();
+        let mut frames = Vec::new();
+        for seq in 1..=(REPLAY_WINDOW + 2) {
+            frames.push(tx.seal(seq, b"x").unwrap());
+        }
+        // Advance the window to the newest frame.
+        rx.open(frames.last().unwrap()).unwrap();
+        // The oldest frame is now outside the 64-frame window.
+        assert!(matches!(rx.open(&frames[0]), Err(OtpError::Replay)));
     }
 
     #[test]
     fn seq_gap_is_allowed_and_pad_gap_is_skipped() {
         let (mut tx, mut rx) = pair("gap");
-        let f1 = tx.seal(1, b"aaaa").unwrap();
-        let _dropped = tx.seal(2, b"bbbb").unwrap();
-        let f3 = tx.seal(3, b"cccc").unwrap();
+        let f1 = tx.seal(1, b"aaaa").unwrap(); // bucket [0,64)
+        let _dropped = tx.seal(2, b"bbbb").unwrap(); // bucket [64,128)
+        let f3 = tx.seal(3, b"cccc").unwrap(); // bucket [128,192)
 
         assert_eq!(rx.open(&f1).unwrap(), b"aaaa");
-        // Offset jumped by 8; take_at burns the hole.
+        // Offset jumped by 64; take_at burns the lost frame's hole.
         assert_eq!(rx.open(&f3).unwrap(), b"cccc");
-        assert_eq!(rx.pad_remaining().unwrap(), 256 - 12);
+        assert_eq!(rx.pad_remaining().unwrap(), 4096 - 192);
     }
 
     #[test]
@@ -490,7 +810,7 @@ mod tests {
     #[test]
     fn wrong_pad_fails_auth() {
         let mut tx = Session::otp(
-            Pad::from_bytes(vec![1u8; 64], [1u8; 16], Direction::AtoB),
+            Pad::from_bytes(vec![1u8; 4096], [1u8; 16], Direction::AtoB),
             Ledger::new(
                 [1u8; 16],
                 Direction::AtoB,
@@ -501,7 +821,7 @@ mod tests {
         )
         .unwrap();
         let mut rx = Session::otp(
-            Pad::from_bytes(vec![2u8; 64], [2u8; 16], Direction::AtoB),
+            Pad::from_bytes(vec![2u8; 4096], [2u8; 16], Direction::AtoB),
             Ledger::new(
                 [2u8; 16],
                 Direction::AtoB,
@@ -513,7 +833,7 @@ mod tests {
         .unwrap();
 
         let frame = tx.seal(1, b"x").unwrap();
-        // pad_id is bound into the AAD; a different pad fails auth.
+        // The pad id is bound into the key derivation and the AAD.
         assert!(matches!(rx.open(&frame), Err(OtpError::Auth)));
     }
 
@@ -533,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn exhaustion_fails_closed() {
+    fn exhaustion_refuses_before_touching_the_ledger() {
         let mut tx = Session::otp(
             Pad::from_bytes(vec![0u8; 4], [0x11; 16], Direction::AtoB),
             test_ledger("exh"),
@@ -543,13 +863,63 @@ mod tests {
 
         assert!(matches!(
             tx.seal(1, b"12345"),
-            Err(OtpError::Pad(PadError::Exhausted { .. }))
+            Err(OtpError::Exhausted {
+                needed: 64,
+                remaining: 4
+            })
         ));
-        assert!(tx.is_failed());
+        // Nothing was claimed, nothing was consumed.
+        assert!(tx.ledger_ranges().unwrap().is_empty());
+        assert_eq!(tx.pad_remaining().unwrap(), 4);
+        assert!(tx.is_exhausted());
+        assert!(!tx.is_failed());
+        // A smaller frame still does not fit the minimum bucket.
         assert!(matches!(
             tx.seal(2, b"ok"),
-            Err(OtpError::SessionFailed)
+            Err(OtpError::Exhausted { .. })
         ));
+    }
+
+    #[test]
+    fn sender_refuses_reused_seq() {
+        let (mut tx, _rx) = pair("seqreuse");
+        tx.seal(1, b"a").unwrap();
+        assert!(matches!(tx.seal(1, b"b"), Err(OtpError::Replay)));
+    }
+
+    #[test]
+    fn oversized_plaintext_is_refused() {
+        let (mut tx, _rx) = pair("big");
+        let big = vec![0u8; OTP_MAX_PLAINTEXT + 1];
+        assert!(matches!(
+            tx.seal(1, &big),
+            Err(OtpError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn session_resumes_after_restart() {
+        let path = env::temp_dir().join(format!("otp_resume_{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        {
+            let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
+            let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
+            let mut tx = Session::otp(pad, ledger, KEY).unwrap();
+            tx.seal(1, b"hello").unwrap();
+        }
+
+        // Restart: fresh pad bytes, same ledger on disk.
+        let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
+        let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
+        let mut tx = Session::otp(pad, ledger, KEY).unwrap();
+        let frame = tx.seal(2, b"world").unwrap();
+        // Resumed at the high-water mark instead of replaying offset 0.
+        assert_eq!(
+            u64::from_be_bytes(frame[10..18].try_into().unwrap()),
+            OTP_BUCKETS[0] as u64
+        );
+        fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -557,11 +927,11 @@ mod tests {
         let (mut tx, mut rx) = pair("noreuse");
         let f1 = tx.seal(1, b"first").unwrap();
         let f2 = tx.seal(2, b"second").unwrap();
-        // Different offsets: the pad is consumed monotonically.
+        // Different buckets: the pad is consumed monotonically.
         let off1 = u64::from_be_bytes(f1[10..18].try_into().unwrap());
         let off2 = u64::from_be_bytes(f2[10..18].try_into().unwrap());
         assert_eq!(off1, 0);
-        assert_eq!(off2, 5);
+        assert_eq!(off2, OTP_BUCKETS[0] as u64);
         assert_eq!(rx.open(&f1).unwrap(), b"first");
         assert_eq!(rx.open(&f2).unwrap(), b"second");
     }

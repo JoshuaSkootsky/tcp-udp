@@ -187,6 +187,37 @@ mod tests {
     }
 
     #[test]
+    fn commitment_covers_header_fields() {
+        let mut rng = EntropySource::new().unwrap();
+        let (_pad, file, _c) = create([9u8; 16], Direction::AtoB, 32, &mut rng);
+
+        // Direction is a valid value after tampering, so only the commitment
+        // can catch it.
+        let mut tampered = file.clone();
+        tampered[21] = Direction::BtoA.as_u8();
+        assert!(matches!(
+            parse(&tampered),
+            Err(PadFileError::BadCommitment)
+        ));
+
+        // Pad id is also part of the commitment pre-image.
+        let mut tampered = file.clone();
+        tampered[5] ^= 0x01;
+        assert!(matches!(
+            parse(&tampered),
+            Err(PadFileError::BadCommitment)
+        ));
+
+        // Creation time too.
+        let mut tampered = file.clone();
+        tampered[30] ^= 0x01;
+        assert!(matches!(
+            parse(&tampered),
+            Err(PadFileError::BadCommitment)
+        ));
+    }
+
+    #[test]
     fn bad_magic_rejected() {
         let mut rng = EntropySource::new().unwrap();
         let (_pad, mut file, _c) = create([1u8; 16], Direction::AtoB, 16, &mut rng);

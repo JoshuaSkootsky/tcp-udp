@@ -1,6 +1,6 @@
 // src/main.rs
 use chrono::Local;
-use tcp_udp::{kdf, EncryptedMessage, Packet};
+use tcp_udp::{kdf, EncryptedMessage, Packet, MAX_DATAGRAM_SIZE};
 use tokio::net::UdpSocket;
 use tokio::time::{interval, Duration};
 use std::io::{self, Write}; // For stdin/stdout interaction
@@ -18,7 +18,7 @@ async fn main() -> std::io::Result<()> {
     // Per-install salt for Argon2id key derivation; client and server must
     // share the same salt file contents to interoperate.
     let salt = kdf::load_or_create_salt(std::path::Path::new("kdf.salt"))?;
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; MAX_DATAGRAM_SIZE];
     let mut heartbeat_interval = interval(Duration::from_secs(FIVE));
 
     println!("UDP Server listening on {}:{}. Waiting for encrypted messages...", LOCAL_HOST, LOCAL_PORT);

@@ -38,8 +38,7 @@ async fn main() -> std::io::Result<()> {
 
                             if let Some(encrypted_msg) = EncryptedMessage::deserialize(&packet.payload) {
                             println!("- Nonce (hex): {}", hex::encode(&encrypted_msg.nonce));
-                            println!("- Ciphertext (hex): {}", hex::encode(&encrypted_msg.ciphertext));
-                            println!("- Tag (hex): {}", hex::encode(&encrypted_msg.tag));
+                            println!("- Ciphertext+Tag (hex): {}", hex::encode(&encrypted_msg.ciphertext_with_tag));
 
                             let mut password_input = String::new();
                             print!("Enter decryption password: ");
@@ -55,20 +54,20 @@ async fn main() -> std::io::Result<()> {
                                     // You could potentially echo back a success message or the plaintext itself
                                     let response_payload = format!("Decrypted: {}", plaintext).as_bytes().to_vec();
                                     let response_packet = Packet::new(2, response_payload); // ID 2 for decryption success
-                                    socket.send_to(&response_packet.serialize(), &addr).await?;
+                                    socket.send_to(&response_packet.serialize().expect("fixed response fits in a packet"), &addr).await?;
                                 },
                                 Err(e) => {
                                     println!("\n!!! Decryption FAILED: {}", e);
                                     println!("(Incorrect password, corrupted data, or invalid nonce/tag)");
                                     let response_payload = format!("Decryption failed: {}", e).as_bytes().to_vec();
                                     let response_packet = Packet::new(3, response_payload); // ID 3 for decryption failure
-                                    socket.send_to(&response_packet.serialize(), &addr).await?;
+                                    socket.send_to(&response_packet.serialize().expect("fixed response fits in a packet"), &addr).await?;
                                 }
                             }
                         } else {
                             println!("Error: Could not deserialize payload into EncryptedMessage.");
                             let response_packet = Packet::new(4, b"Error: Invalid EncryptedMessage format".to_vec());
-                            socket.send_to(&response_packet.serialize(), &addr).await?;
+                            socket.send_to(&response_packet.serialize().expect("fixed response fits in a packet"), &addr).await?;
                         }
                     } else {
                         println!("Error: Could not deserialize received bytes into a Packet.");

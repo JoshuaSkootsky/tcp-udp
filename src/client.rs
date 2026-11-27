@@ -1,13 +1,13 @@
 // src/client.rs
-use tcp_udp::{Packet, EncryptedMessage};
+use tcp_udp::{Packet};
 use tokio::net::UdpSocket;
 use std::io::{self, Write}; // For stdin/stdout interaction
 use hex; // For converting bytes to hex for display
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?; // Bind to an ephemeral port
-    let server_addr = "127.0.0.1:8080";
+    let socket = UdpSocket::bind("0.0.0.0:0").await?; // Bind to an ephemeral source port
+    let server_addr = "127.0.0.1:8080"; // know where the server is
 
     println!("UDP Client started. Sending encrypted messages to {}", server_addr);
 
@@ -34,8 +34,7 @@ async fn main() -> std::io::Result<()> {
             Ok(encrypted_msg) => {
                 println!("Encryption successful!");
                 println!("- Nonce (hex): {}", hex::encode(&encrypted_msg.nonce));
-                println!("- Ciphertext (hex): {}", hex::encode(&encrypted_msg.ciphertext));
-                println!("- Tag (hex): {}", hex::encode(&encrypted_msg.tag));
+                println!("- Ciphertext+Tag (hex): {}", hex::encode(&encrypted_msg.ciphertext_with_tag));
 
                 // Serialize the EncryptedMessage into the payload of a Packet
                 let packet_payload = encrypted_msg.serialize();
@@ -43,7 +42,7 @@ async fn main() -> std::io::Result<()> {
                 let packet_to_send = Packet::new(1, packet_payload);
 
                 println!("Sending packet to server...");
-                socket.send_to(&packet_to_send.serialize(), server_addr).await?;
+                socket.send_to(&packet_to_send.serialize().expect("user message fits in a packet"), server_addr).await?;
                 println!("Packet sent. Waiting for response...");
 
                 let mut buf = [0u8; 1024];

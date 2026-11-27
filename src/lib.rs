@@ -14,10 +14,14 @@
 //! [len: u16 BE][id: u16 BE][payload ...]
 //! ```
 
+pub mod entropy;
 pub mod kdf;
 pub mod pad;
+pub mod padfile;
 
+pub use entropy::EntropySource;
 pub use pad::{Direction, Pad, PadError, PadId};
+pub use padfile::{PadFileError, PadMeta};
 
 use std::fmt;
 

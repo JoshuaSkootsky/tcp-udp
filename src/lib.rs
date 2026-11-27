@@ -15,6 +15,9 @@
 //! ```
 
 pub mod kdf;
+pub mod pad;
+
+pub use pad::{Direction, Pad, PadError, PadId};
 
 use std::fmt;
 

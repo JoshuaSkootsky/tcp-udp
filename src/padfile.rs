@@ -14,7 +14,6 @@
 
 use crate::pad::{Direction, Pad, PadId};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -117,12 +116,17 @@ pub fn parse(bytes: &[u8]) -> Result<(Pad, PadMeta), PadFileError> {
     let mut id = [0u8; 16];
     id.copy_from_slice(&bytes[5..21]);
     let direction = Direction::from_u8(bytes[21]).ok_or(PadFileError::BadDirection)?;
-    let total_len = u64::from_be_bytes(bytes[22..30].try_into().unwrap()) as usize;
+    let total_len = usize::try_from(u64::from_be_bytes(bytes[22..30].try_into().unwrap()))
+        .map_err(|_| PadFileError::LengthMismatch)?;
     let created_at = u64::from_be_bytes(bytes[30..38].try_into().unwrap());
     let mut commitment = [0u8; 32];
     commitment.copy_from_slice(&bytes[38..70]);
 
-    if bytes.len() != HEADER_LEN + total_len {
+    // Guard against overflow from a hostile length field.
+    let expected = HEADER_LEN
+        .checked_add(total_len)
+        .ok_or(PadFileError::LengthMismatch)?;
+    if bytes.len() != expected {
         return Err(PadFileError::LengthMismatch);
     }
     let body = &bytes[HEADER_LEN..];
@@ -146,18 +150,13 @@ pub fn parse(bytes: &[u8]) -> Result<(Pad, PadMeta), PadFileError> {
 /// Writes `bytes` to `path` and fsyncs. Use for pad files and any other
 /// data that must survive a crash.
 pub fn write_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut f = fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+    crate::fsutil::write_sync(path, bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entropy::EntropySource;
-    use rand::RngCore;
 
     #[test]
     fn round_trip_create_parse() {
@@ -181,7 +180,10 @@ mod tests {
         // Flip a body byte -> commitment no longer matches.
         let last = file.len() - 1;
         file[last] ^= 0x01;
-        assert_eq!(parse(&file), Err(PadFileError::BadCommitment));
+        assert!(matches!(
+            parse(&file),
+            Err(PadFileError::BadCommitment)
+        ));
     }
 
     #[test]
@@ -189,13 +191,13 @@ mod tests {
         let mut rng = EntropySource::new().unwrap();
         let (_pad, mut file, _c) = create([1u8; 16], Direction::AtoB, 16, &mut rng);
         file[0] = b'X';
-        assert_eq!(parse(&file), Err(PadFileError::BadMagic));
+        assert!(matches!(parse(&file), Err(PadFileError::BadMagic)));
     }
 
     #[test]
     fn truncated_rejected() {
         let bytes = [0u8; 10];
-        assert_eq!(parse(&bytes), Err(PadFileError::Truncated));
+        assert!(matches!(parse(&bytes), Err(PadFileError::Truncated)));
     }
 
     #[test]
@@ -203,7 +205,7 @@ mod tests {
         let mut rng = EntropySource::new().unwrap();
         let (_pad, mut file, _c) = create([2u8; 16], Direction::AtoB, 16, &mut rng);
         file.pop(); // drop a body byte
-        assert_eq!(parse(&file), Err(PadFileError::LengthMismatch));
+        assert!(matches!(parse(&file), Err(PadFileError::LengthMismatch)));
     }
 
     #[test]

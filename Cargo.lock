@@ -590,17 +590,14 @@ dependencies = [
 name = "tcp-udp"
 version = "0.1.0"
 dependencies = [
- "aes",
  "aes-gcm",
  "argon2",
- "bytes",
  "chrono",
  "hex",
  "rand",
  "rand_chacha",
  "sha2",
  "tokio",
- "typenum",
  "zeroize",
 ]
 

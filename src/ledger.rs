@@ -14,7 +14,7 @@ use crate::pad::Direction;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A half-open byte range `[start, end)` claimed from a pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,11 +95,7 @@ impl MonotonicCounter for FileCounter {
                 "counter rewind refused",
             ));
         }
-        fs::write(&self.path, new.to_be_bytes())?;
-        // fsync best-effort
-        if let Ok(f) = fs::File::open(&self.path) {
-            let _ = f.sync_all();
-        }
+        crate::fsutil::write_atomic_sync(&self.path, &new.to_be_bytes())?;
         self.value = new;
         Ok(())
     }
@@ -122,7 +118,12 @@ fn parse_ledger(bytes: &[u8]) -> Result<(Vec<Range>, usize), LedgerError> {
     }
     // bytes[5..21] pad_id, bytes[21] direction (not re-validated here)
     let num = u32::from_be_bytes(bytes[22..26].try_into().unwrap()) as usize;
-    let expected_len = HEADER_FIXED + num * RANGE_SIZE + 8 + 32;
+    // Guard against overflow from a hostile range count.
+    let expected_len = num
+        .checked_mul(RANGE_SIZE)
+        .and_then(|n| HEADER_FIXED.checked_add(n))
+        .and_then(|n| n.checked_add(8 + 32))
+        .ok_or_else(|| LedgerError::Corrupt("length overflow".into()))?;
     if bytes.len() != expected_len {
         return Err(LedgerError::Corrupt("length mismatch".into()));
     }
@@ -244,13 +245,13 @@ impl Ledger {
         &self.ranges
     }
 
+    /// Durably persists the ledger. Crash-safe: temp file -> fsync ->
+    /// rename -> fsync parent dir. [`Ledger::claim`] does not return until
+    /// this completes, so a caller that transmits after `claim` can never
+    /// transmit a frame whose pad consumption is not durable.
     fn persist(&self) -> Result<(), LedgerError> {
         let bytes = serialize_ledger(self.pad_id, self.direction, &self.ranges, self.high_water);
-        // Write + fsync.
-        let mut f = fs::File::create(&self.path)?;
-        use std::io::Write;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        crate::fsutil::write_atomic_sync(&self.path, &bytes)?;
         Ok(())
     }
 }
@@ -343,6 +344,24 @@ mod tests {
         bytes[0] ^= 0x01;
         fs::write(&path, &bytes).unwrap();
         let err = Ledger::new([6u8; 16], Direction::AtoB, path.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn hostile_range_count_refused() {
+        let path = temp_path("hostile");
+        let _ = fs::remove_file(&path);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"LDG1");
+        bytes.push(1);
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.push(0);
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 40]); // reach the minimum length
+        fs::write(&path, &bytes).unwrap();
+
+        let err = Ledger::new([9u8; 16], Direction::AtoB, path.clone()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         fs::remove_file(&path).ok();
     }

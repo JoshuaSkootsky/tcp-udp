@@ -15,12 +15,14 @@
 //! ```
 
 pub mod entropy;
+pub mod fsutil;
 pub mod kdf;
 pub mod ledger;
 pub mod pad;
 pub mod padfile;
 
 pub use entropy::EntropySource;
+pub use fsutil::{write_atomic_sync, write_sync};
 pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
@@ -47,6 +49,16 @@ const NONCE_LEN: usize = 12;
 /// AES-GCM authentication tag length in bytes.
 const TAG_LEN: usize = 16;
 
+/// Wire-format version for [`EncryptedMessage`].
+const VERSION: u8 = 1;
+
+/// Maximum serialized datagram size (id + payload) for the UDP path.
+///
+/// Conservative IPv6-safe value that avoids IP fragmentation. Stream
+/// transports use [`MAX_PACKET_SIZE`] instead; datagrams get their length
+/// from the socket boundary and must stay small.
+pub const MAX_DATAGRAM_SIZE: usize = 1200;
+
 /// Errors returned when serializing a [`Packet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketError {
@@ -57,6 +69,13 @@ pub enum PacketError {
         /// The maximum accepted payload length.
         max: usize,
     },
+    /// The serialized packet exceeds [`MAX_DATAGRAM_SIZE`].
+    DatagramTooLarge {
+        /// The offending serialized length.
+        len: usize,
+        /// The maximum accepted datagram length.
+        max: usize,
+    },
 }
 
 impl fmt::Display for PacketError {
@@ -64,6 +83,9 @@ impl fmt::Display for PacketError {
         match self {
             PacketError::PayloadTooLarge { len, max } => {
                 write!(f, "payload of {len} bytes exceeds the {max}-byte packet limit")
+            }
+            PacketError::DatagramTooLarge { len, max } => {
+                write!(f, "datagram of {len} bytes exceeds the {max}-byte limit")
             }
         }
     }
@@ -99,6 +121,20 @@ impl Packet {
         buf.extend_from_slice(&self.id.to_be_bytes());
         buf.extend_from_slice(&self.payload);
         Ok(buf)
+    }
+
+    /// Serializes for a datagram transport, enforcing the smaller
+    /// [`MAX_DATAGRAM_SIZE`] cap so one packet cannot force IP
+    /// fragmentation.
+    pub fn serialize_datagram(&self) -> Result<Vec<u8>, PacketError> {
+        let body = self.serialize()?;
+        if body.len() > MAX_DATAGRAM_SIZE {
+            return Err(PacketError::DatagramTooLarge {
+                len: body.len(),
+                max: MAX_DATAGRAM_SIZE,
+            });
+        }
+        Ok(body)
     }
 
     /// Parses a serialized packet body.
@@ -208,11 +244,12 @@ impl Packet {
 /// Wire format:
 ///
 /// ```text
-/// [nonce_len: u8][tag_len: u8][nonce][ciphertext_with_tag]
+/// [version: u8][nonce_len: u8][tag_len: u8][nonce][ciphertext_with_tag]
 /// ```
 ///
 /// `ciphertext_with_tag` is the AES-GCM ciphertext with its authentication
-/// tag as the trailing `tag_len` bytes.
+/// tag as the trailing `tag_len` bytes. The leading version byte keeps the
+/// layout extensible without a flag day.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedMessage {
     /// The unique nonce (12 bytes for AES-GCM).
@@ -229,7 +266,8 @@ impl EncryptedMessage {
             self.ciphertext_with_tag.len() >= TAG_LEN,
             "ciphertext must carry its authentication tag"
         );
-        let mut buf = Vec::with_capacity(2 + self.nonce.len() + self.ciphertext_with_tag.len());
+        let mut buf = Vec::with_capacity(3 + self.nonce.len() + self.ciphertext_with_tag.len());
+        buf.push(VERSION);
         buf.push(self.nonce.len() as u8);
         buf.push(TAG_LEN as u8);
         buf.extend_from_slice(&self.nonce);
@@ -239,13 +277,16 @@ impl EncryptedMessage {
 
     /// Deserializes a byte vector back into an [`EncryptedMessage`].
     pub fn deserialize(data: &[u8]) -> Option<Self> {
-        if data.len() < 2 {
-            // Need at least nonce_len and tag_len bytes.
+        if data.len() < 3 {
+            // Need version, nonce_len and tag_len.
+            return None;
+        }
+        if data[0] != VERSION {
             return None;
         }
 
-        let nonce_len = data[0] as usize;
-        let tag_len = data[1] as usize;
+        let nonce_len = data[1] as usize;
+        let tag_len = data[2] as usize;
 
         // AES-GCM fixes both parameters; reject anything else so malformed
         // frames fail here instead of failing decryption with an opaque error.
@@ -253,7 +294,7 @@ impl EncryptedMessage {
             return None;
         }
 
-        let header = 2;
+        let header = 3;
         // The body must hold the nonce and the full tag; the ciphertext
         // itself may be empty (encrypting an empty plaintext).
         if data.len() < header + nonce_len + tag_len {
@@ -406,19 +447,124 @@ mod tests {
     #[test]
     fn encrypted_message_deserialize_rejects_bad_parameters() {
         // Header claiming an 11-byte nonce.
-        let mut bytes = vec![11u8, TAG_LEN as u8];
+        let mut bytes = vec![VERSION, 11u8, TAG_LEN as u8];
         bytes.extend_from_slice(&[0u8; 11 + TAG_LEN]);
         assert_eq!(EncryptedMessage::deserialize(&bytes), None);
 
         // Header claiming a 15-byte tag.
-        let mut bytes = vec![NONCE_LEN as u8, 15];
+        let mut bytes = vec![VERSION, NONCE_LEN as u8, 15];
         bytes.extend_from_slice(&[0u8; NONCE_LEN + 15]);
         assert_eq!(EncryptedMessage::deserialize(&bytes), None);
 
         // Truncated body: claims nonce + tag but carries neither in full.
-        let mut bytes = vec![NONCE_LEN as u8, TAG_LEN as u8];
+        let mut bytes = vec![VERSION, NONCE_LEN as u8, TAG_LEN as u8];
         bytes.extend_from_slice(&[0u8; NONCE_LEN + TAG_LEN - 1]);
         assert_eq!(EncryptedMessage::deserialize(&bytes), None);
+    }
+
+    #[test]
+    fn encrypted_message_rejects_unknown_version() {
+        let mut bytes = vec![VERSION + 1, NONCE_LEN as u8, TAG_LEN as u8];
+        bytes.extend_from_slice(&[0u8; NONCE_LEN + TAG_LEN]);
+        assert_eq!(EncryptedMessage::deserialize(&bytes), None);
+    }
+
+    // --- Golden wire vectors ------------------------------------------------
+    //
+    // These pin the exact byte layout. Any future refactor that silently
+    // changes the format fails here instead of only failing interop.
+
+    #[test]
+    fn golden_packet_wire_vector() {
+        // Datagram body: [id: u16 BE][payload].
+        let p = Packet::new(0x0102, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            p.serialize().unwrap(),
+            vec![0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF]
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_stream_frame_vector() {
+        // Stream framing: [len: u16 BE][id: u16 BE][payload], where len
+        // counts id + payload but not itself.
+        let (mut a, mut b) = duplex(64);
+        Packet::new(0x0102, vec![0xAA, 0xBB])
+            .send(&mut a)
+            .await
+            .unwrap();
+        let mut raw = [0u8; 6];
+        b.read_exact(&mut raw).await.unwrap();
+        assert_eq!(raw, [0x00, 0x04, 0x01, 0x02, 0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn golden_encrypted_message_vector() {
+        // [version][nonce_len][tag_len][nonce][ciphertext||tag].
+        let msg = EncryptedMessage {
+            nonce: vec![0x01; NONCE_LEN],
+            ciphertext_with_tag: vec![0xAB; 4 + TAG_LEN],
+        };
+        let mut expected = vec![VERSION, NONCE_LEN as u8, TAG_LEN as u8];
+        expected.extend_from_slice(&[0x01; NONCE_LEN]);
+        expected.extend_from_slice(&[0xAB; 4 + TAG_LEN]);
+        assert_eq!(msg.serialize(), expected);
+        assert_eq!(EncryptedMessage::deserialize(&expected), Some(msg));
+    }
+
+    #[test]
+    fn golden_full_packet_vector() {
+        // Nesting: Packet(id=1, EncryptedMessage(...)).
+        let msg = EncryptedMessage {
+            nonce: vec![0x00; NONCE_LEN],
+            ciphertext_with_tag: vec![0x11; 3 + TAG_LEN],
+        };
+        let packet = Packet::new(1, msg.serialize());
+        let bytes = packet.serialize().unwrap();
+
+        let mut expected = vec![0x00, 0x01, VERSION, NONCE_LEN as u8, TAG_LEN as u8];
+        expected.extend_from_slice(&[0x00; NONCE_LEN]);
+        expected.extend_from_slice(&[0x11; 3 + TAG_LEN]);
+        assert_eq!(bytes, expected);
+    }
+
+    // --- Datagram cap -------------------------------------------------------
+
+    #[test]
+    fn datagram_cap_rejects_oversized() {
+        let p = Packet::new(1, vec![0u8; MAX_DATAGRAM_SIZE]);
+        assert!(matches!(
+            p.serialize_datagram(),
+            Err(PacketError::DatagramTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn datagram_cap_accepts_exactly_max() {
+        let p = Packet::new(1, vec![0u8; MAX_DATAGRAM_SIZE - U16_SIZE]);
+        let body = p.serialize_datagram().unwrap();
+        assert_eq!(body.len(), MAX_DATAGRAM_SIZE);
+    }
+
+    // --- Parser robustness --------------------------------------------------
+
+    #[test]
+    fn decoders_never_panic_on_arbitrary_bytes() {
+        // Deterministic pseudo-random corpus. The cargo-fuzz target in
+        // fuzz/ does the coverage-guided version of this.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for len in 0..256 {
+            let mut data = vec![0u8; len];
+            for b in data.iter_mut() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *b = (state >> 33) as u8;
+            }
+            let _ = Packet::deserialize(&data);
+            let _ = EncryptedMessage::deserialize(&data);
+            let _ = crate::padfile::parse(&data);
+        }
     }
 
     #[test]

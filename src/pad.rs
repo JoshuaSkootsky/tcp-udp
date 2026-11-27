@@ -55,7 +55,6 @@ impl std::fmt::Display for PadError {
 impl std::error::Error for PadError {}
 
 /// One-time pad material.
-#[derive(Debug, PartialEq, Eq)]
 pub struct Pad {
     bytes: Vec<u8>,
     cursor: usize,

@@ -18,12 +18,14 @@ pub mod entropy;
 pub mod fsutil;
 pub mod kdf;
 pub mod ledger;
+pub mod otp;
 pub mod pad;
 pub mod padfile;
 
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
 pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
+pub use otp::{OtpError, Profile, Session};
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
 

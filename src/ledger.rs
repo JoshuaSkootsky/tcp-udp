@@ -241,6 +241,14 @@ impl Ledger {
         self.high_water
     }
 
+    pub fn pad_id(&self) -> [u8; 16] {
+        self.pad_id
+    }
+
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
     pub fn ranges(&self) -> &[Range] {
         &self.ranges
     }

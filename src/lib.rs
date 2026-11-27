@@ -16,10 +16,12 @@
 
 pub mod entropy;
 pub mod kdf;
+pub mod ledger;
 pub mod pad;
 pub mod padfile;
 
 pub use entropy::EntropySource;
+pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
 

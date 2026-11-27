@@ -14,12 +14,13 @@
 //! [len: u16 BE][id: u16 BE][payload ...]
 //! ```
 
+pub mod kdf;
+
 use std::fmt;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Size of each `u16` field (length prefix, packet id) on the wire.
@@ -136,23 +137,16 @@ impl Packet {
         Ok(Self { payload, id })
     }
 
-    /// Derives a 32-byte AES-256 key from a password.
-    ///
-    /// NOTE: fast, unsalted SHA-256 is not a password KDF; this is replaced
-    /// by Argon2id in the next commit.
-    fn derive_key(password: &str) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(password.as_bytes());
-        hasher.finalize().into()
-    }
-
     /// Encrypts a payload using AES-256-GCM with a fresh random nonce.
     /// Returns an [`EncryptedMessage`] ready to be sent as a packet payload.
+    /// The AES key is derived with Argon2id from the password and the
+    /// per-install salt (see [`kdf`]).
     pub fn encrypt_payload(
         password: &str,
+        salt: &[u8],
         plaintext: &[u8],
     ) -> Result<EncryptedMessage, String> {
-        let key = Self::derive_key(password);
+        let key = kdf::derive_key(password, salt)?;
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
 
@@ -174,9 +168,11 @@ impl Packet {
     /// Decrypts an [`EncryptedMessage`] using AES-256-GCM.
     ///
     /// Returns the original plaintext, or an error if authentication fails
-    /// (incorrect password or corrupted data).
+    /// (incorrect password or corrupted data). The key must be derived from
+    /// the same password and salt used to encrypt.
     pub fn decrypt_payload(
         password: &str,
+        salt: &[u8],
         encrypted_msg: &EncryptedMessage,
     ) -> Result<Vec<u8>, String> {
         if encrypted_msg.nonce.len() != NONCE_LEN {
@@ -185,7 +181,7 @@ impl Packet {
                 encrypted_msg.nonce.len()
             ));
         }
-        let key = Self::derive_key(password);
+        let key = kdf::derive_key(password, salt)?;
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
 
@@ -269,6 +265,8 @@ mod tests {
 
     const PASSWORD: &str = "correct horse battery staple";
     const PLAINTEXT: &[u8] = b"attack at dawn";
+    const SALT: [u8; kdf::SALT_LEN] = *b"0123456789abcdef";
+    const OTHER_SALT: [u8; kdf::SALT_LEN] = *b"fedcba9876543210";
 
     // --- Packet codec -----------------------------------------------------
 
@@ -341,51 +339,57 @@ mod tests {
 
     #[test]
     fn encrypted_round_trip_recovers_plaintext() {
-        let msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         assert_eq!(
-            Packet::decrypt_payload(PASSWORD, &msg).unwrap(),
+            Packet::decrypt_payload(PASSWORD, &SALT, &msg).unwrap(),
             PLAINTEXT
         );
     }
 
     #[test]
     fn empty_plaintext_round_trips() {
-        let msg = Packet::encrypt_payload(PASSWORD, b"").unwrap();
-        assert_eq!(Packet::decrypt_payload(PASSWORD, &msg).unwrap(), b"");
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, b"").unwrap();
+        assert_eq!(Packet::decrypt_payload(PASSWORD, &SALT, &msg).unwrap(), b"");
     }
 
     #[test]
     fn fresh_nonce_per_message() {
-        let a = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
-        let b = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let a = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
+        let b = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         assert_ne!(a.nonce, b.nonce);
         assert_ne!(a.ciphertext_with_tag, b.ciphertext_with_tag);
     }
 
     #[test]
     fn wrong_password_fails_to_decrypt() {
-        let msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
-        assert!(Packet::decrypt_payload("wrong password", &msg).is_err());
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
+        assert!(Packet::decrypt_payload("wrong password", &SALT, &msg).is_err());
+    }
+
+    #[test]
+    fn salt_mismatch_fails_to_decrypt() {
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
+        assert!(Packet::decrypt_payload(PASSWORD, &OTHER_SALT, &msg).is_err());
     }
 
     #[test]
     fn flipped_ciphertext_byte_fails_authentication() {
-        let mut msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let mut msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         msg.ciphertext_with_tag[0] ^= 0x01;
-        assert!(Packet::decrypt_payload(PASSWORD, &msg).is_err());
+        assert!(Packet::decrypt_payload(PASSWORD, &SALT, &msg).is_err());
     }
 
     #[test]
     fn flipped_tag_byte_fails_authentication() {
-        let mut msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let mut msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         let last = msg.ciphertext_with_tag.len() - 1;
         msg.ciphertext_with_tag[last] ^= 0x01;
-        assert!(Packet::decrypt_payload(PASSWORD, &msg).is_err());
+        assert!(Packet::decrypt_payload(PASSWORD, &SALT, &msg).is_err());
     }
 
     #[test]
     fn encrypted_message_wire_round_trip() {
-        let msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         let bytes = msg.serialize();
         assert_eq!(EncryptedMessage::deserialize(&bytes), Some(msg));
     }
@@ -410,10 +414,10 @@ mod tests {
 
     #[test]
     fn decrypt_rejects_wrong_nonce_length() {
-        let msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         let mut tampered = msg.clone();
         tampered.nonce.push(0u8);
-        assert!(Packet::decrypt_payload(PASSWORD, &tampered).is_err());
+        assert!(Packet::decrypt_payload(PASSWORD, &SALT, &tampered).is_err());
     }
 
     // --- Full stack ---------------------------------------------------------
@@ -421,13 +425,13 @@ mod tests {
     #[test]
     fn full_wire_round_trip() {
         // encrypt -> packet payload -> serialize -> deserialize -> decrypt
-        let msg = Packet::encrypt_payload(PASSWORD, PLAINTEXT).unwrap();
+        let msg = Packet::encrypt_payload(PASSWORD, &SALT, PLAINTEXT).unwrap();
         let packet = Packet::new(1, msg.serialize());
         let bytes = packet.serialize().unwrap();
         let parsed = Packet::deserialize(&bytes).unwrap();
         let parsed_msg = EncryptedMessage::deserialize(&parsed.payload).unwrap();
         assert_eq!(
-            Packet::decrypt_payload(PASSWORD, &parsed_msg).unwrap(),
+            Packet::decrypt_payload(PASSWORD, &SALT, &parsed_msg).unwrap(),
             PLAINTEXT
         );
     }

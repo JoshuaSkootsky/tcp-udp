@@ -1,5 +1,5 @@
 // src/client.rs
-use tcp_udp::{Packet};
+use tcp_udp::{kdf, Packet};
 use tokio::net::UdpSocket;
 use std::io::{self, Write}; // For stdin/stdout interaction
 use hex; // For converting bytes to hex for display
@@ -8,6 +8,10 @@ use hex; // For converting bytes to hex for display
 async fn main() -> std::io::Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?; // Bind to an ephemeral source port
     let server_addr = "127.0.0.1:8080"; // know where the server is
+
+    // Per-install salt for Argon2id key derivation; both sides must share
+    // the same salt file contents to interoperate.
+    let salt = kdf::load_or_create_salt(std::path::Path::new("kdf.salt"))?;
 
     println!("UDP Client started. Sending encrypted messages to {}", server_addr);
 
@@ -30,7 +34,7 @@ async fn main() -> std::io::Result<()> {
         let password = password_input.trim();
 
         println!("Encrypting message...");
-        match Packet::encrypt_payload(password, plaintext.as_bytes()) {
+        match Packet::encrypt_payload(password, &salt, plaintext.as_bytes()) {
             Ok(encrypted_msg) => {
                 println!("Encryption successful!");
                 println!("- Nonce (hex): {}", hex::encode(&encrypted_msg.nonce));

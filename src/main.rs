@@ -1,6 +1,6 @@
 // src/main.rs
 use chrono::Local;
-use tcp_udp::{Packet, EncryptedMessage};
+use tcp_udp::{kdf, EncryptedMessage, Packet};
 use tokio::net::UdpSocket;
 use tokio::time::{interval, Duration};
 use std::io::{self, Write}; // For stdin/stdout interaction
@@ -14,6 +14,10 @@ const FIVE: u64 = 5;
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let socket = UdpSocket::bind((LOCAL_HOST, LOCAL_PORT)).await?;
+
+    // Per-install salt for Argon2id key derivation; client and server must
+    // share the same salt file contents to interoperate.
+    let salt = kdf::load_or_create_salt(std::path::Path::new("kdf.salt"))?;
     let mut buf = [0u8; 1024];
     let mut heartbeat_interval = interval(Duration::from_secs(FIVE));
 
@@ -46,7 +50,7 @@ async fn main() -> std::io::Result<()> {
                             io::stdin().read_line(&mut password_input)?;
                             let password = password_input.trim();
 
-                            match Packet::decrypt_payload(password, &encrypted_msg) {
+                            match Packet::decrypt_payload(password, &salt, &encrypted_msg) {
                                 Ok(plaintext_bytes) => {
                                     let plaintext = String::from_utf8_lossy(&plaintext_bytes);
                                     println!("\n>>> Decryption SUCCESSFUL! <<<");

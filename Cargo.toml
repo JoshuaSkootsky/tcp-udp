@@ -11,9 +11,10 @@ bytes = "1"
 # Encryption
 aes-gcm = "0.10"
 aes = "0.8" # For the AES cipher core
+argon2 = "0.5" # Password KDF (replaces raw SHA-256)
 rand = { version = "0.8", features = ["getrandom"] }
 hex = "0.4"
-sha2 = "0.10" # For simple key derivation
+sha2 = "0.10" # Entropy conditioning for the pad generator
 typenum = "1.18.0"
 
 [[bin]]

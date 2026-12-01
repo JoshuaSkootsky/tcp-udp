@@ -14,8 +14,10 @@
 
 pub mod entropy;
 pub mod fsutil;
+pub mod handshake;
 pub mod kdf;
 pub mod kem;
+pub mod kmac;
 pub mod ledger;
 pub mod otp;
 pub mod pad;
@@ -23,6 +25,10 @@ pub mod padfile;
 
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
+pub use handshake::{
+    HandshakeError, HandshakeParams, PendingSession, ReplayCache, SessionKeys, SessionRequest,
+    SessionResponse,
+};
 pub use kem::{
     Ciphertext, ClassicMcEliece6960119f, Kem, KemError, PublicKey, SecretKey, SharedSecret,
 };

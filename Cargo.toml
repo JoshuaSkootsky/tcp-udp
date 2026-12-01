@@ -17,12 +17,15 @@ classic-mceliece-rust = { version = "3.1", features = ["mceliece6960119f"] }
 
 # Encryption
 aes-gcm = "0.10"
+# KMAC256 combiner for the session handshake (SP 800-185)
+sha3 = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5" # Password KDF (replaces raw SHA-256)
 rand = { version = "0.8", features = ["getrandom"] }
 rand_chacha = "0.3" # ChaCha20 conditioning for the entropy source
 hex = "0.4"
 hkdf = "0.12" # Session key/nonce derivation and entropy conditioning
 sha2 = "0.10" # Commitments, ledger checksums, HKDF
+subtle = "2" # Constant-time confirmation-tag comparison
 zeroize = "1.7" # Secure memory wiping for pad material
 
 [[bin]]

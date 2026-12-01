@@ -12,6 +12,10 @@ libfuzzer-sys = "0.4"
 
 [dependencies.tcp-udp]
 path = ".."
+# Exercise both handshake ciphertext lengths (short test KEM and McEliece)
+# in the decoder fuzzer. The test KEM is insecure by construction and is
+# never enabled for production builds.
+features = ["test-kem"]
 
 [[bin]]
 name = "decode"

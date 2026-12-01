@@ -68,6 +68,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ledger::{Ledger, LedgerError, Range};
 use crate::pad::{Pad, PadError, PadId};
@@ -210,13 +211,13 @@ fn derive_session_keys(
     master: &[u8; 32],
     salt: &[u8],
     info: &[u8],
-) -> ([u8; 32], [u8; 32]) {
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let hk = Hkdf::<Sha256>::new(Some(salt), master);
-    let mut okm = [0u8; 64];
-    hk.expand(info, &mut okm)
+    let mut okm = Zeroizing::new([0u8; 64]);
+    hk.expand(info, &mut okm[..])
         .expect("64 bytes is a valid HKDF-SHA256 output length");
-    let mut aead = [0u8; 32];
-    let mut nonce = [0u8; 32];
+    let mut aead = Zeroizing::new([0u8; 32]);
+    let mut nonce = Zeroizing::new([0u8; 32]);
     aead.copy_from_slice(&okm[..32]);
     nonce.copy_from_slice(&okm[32..]);
     (aead, nonce)
@@ -313,13 +314,13 @@ pub struct Session {
 impl Session {
     /// AEAD-only session (no pad). `key` is the 32-byte session key and must
     /// not be reused across sessions that restart `seq`.
-    pub fn aead_only(key: [u8; 32]) -> Result<Self, OtpError> {
+    pub fn aead_only(key: &[u8; 32]) -> Result<Self, OtpError> {
         let (aead_key, nonce_key) = derive_session_keys(
-            &key,
+            key,
             b"tcp-udp aead-only salt v1",
             b"tcp-udp aead-only session keys v1",
         );
-        let cipher = Aes256Gcm::new_from_slice(&aead_key)
+        let cipher = Aes256Gcm::new_from_slice(&aead_key[..])
             .map_err(|_| OtpError::Malformed("invalid key"))?;
         Ok(Self {
             cipher,
@@ -327,7 +328,7 @@ impl Session {
             pad_id: [0u8; 16],
             pad: None,
             ledger: None,
-            nonce_key,
+            nonce_key: *nonce_key,
             replay: ReplayWindow::new(),
             last_seal_seq: None,
             failed: false,
@@ -339,7 +340,7 @@ impl Session {
     ///
     /// The pad is advanced to the ledger's high-water mark, so a session can
     /// restart against an existing ledger without replaying spent material.
-    pub fn otp(mut pad: Pad, ledger: Ledger, key: [u8; 32]) -> Result<Self, OtpError> {
+    pub fn otp(mut pad: Pad, ledger: Ledger, key: &[u8; 32]) -> Result<Self, OtpError> {
         if ledger.pad_id() != pad.id() || ledger.direction() != pad.direction() {
             return Err(OtpError::Mismatch);
         }
@@ -354,11 +355,11 @@ impl Session {
         salt[..16].copy_from_slice(&pad.id());
         salt[16] = pad.direction().as_u8();
         let (aead_key, nonce_key) = derive_session_keys(
-            &key,
+            key,
             &salt,
             b"tcp-udp otp session keys v1",
         );
-        let cipher = Aes256Gcm::new_from_slice(&aead_key)
+        let cipher = Aes256Gcm::new_from_slice(&aead_key[..])
             .map_err(|_| OtpError::Malformed("invalid key"))?;
         Ok(Self {
             cipher,
@@ -366,7 +367,7 @@ impl Session {
             pad_id: pad.id(),
             pad: Some(pad),
             ledger: Some(ledger),
-            nonce_key,
+            nonce_key: *nonce_key,
             replay: ReplayWindow::new(),
             last_seal_seq: None,
             failed: false,
@@ -645,6 +646,12 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.nonce_key.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,8 +672,8 @@ mod tests {
     }
 
     fn pair(tag: &str) -> (Session, Session) {
-        let tx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_tx")), KEY).unwrap();
-        let rx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_rx")), KEY).unwrap();
+        let tx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_tx")), &KEY).unwrap();
+        let rx = Session::otp(test_pad(4096), test_ledger(&format!("{tag}_rx")), &KEY).unwrap();
         (tx, rx)
     }
 
@@ -679,8 +686,8 @@ mod tests {
 
     #[test]
     fn aead_only_round_trip() {
-        let mut tx = Session::aead_only(KEY).unwrap();
-        let mut rx = Session::aead_only(KEY).unwrap();
+        let mut tx = Session::aead_only(&KEY).unwrap();
+        let mut rx = Session::aead_only(&KEY).unwrap();
         let frame = tx.seal(1, b"hello aead").unwrap();
         assert_eq!(rx.open(&frame).unwrap(), b"hello aead");
     }
@@ -764,8 +771,8 @@ mod tests {
 
     #[test]
     fn replay_window_rejects_frames_older_than_the_window() {
-        let mut tx = Session::aead_only(KEY).unwrap();
-        let mut rx = Session::aead_only(KEY).unwrap();
+        let mut tx = Session::aead_only(&KEY).unwrap();
+        let mut rx = Session::aead_only(&KEY).unwrap();
         let mut frames = Vec::new();
         for seq in 1..=(REPLAY_WINDOW + 2) {
             frames.push(tx.seal(seq, b"x").unwrap());
@@ -798,7 +805,7 @@ mod tests {
 
     #[test]
     fn profile_downgrade_is_refused() {
-        let mut aead_tx = Session::aead_only(KEY).unwrap();
+        let mut aead_tx = Session::aead_only(&KEY).unwrap();
         let frame = aead_tx.seal(1, b"x").unwrap();
         let (_tx, mut otp_rx) = pair("down");
         assert!(matches!(
@@ -817,7 +824,7 @@ mod tests {
                 env::temp_dir().join(format!("otp_wp_tx_{}", std::process::id())),
             )
             .unwrap(),
-            KEY,
+            &KEY,
         )
         .unwrap();
         let mut rx = Session::otp(
@@ -828,7 +835,7 @@ mod tests {
                 env::temp_dir().join(format!("otp_wp_rx_{}", std::process::id())),
             )
             .unwrap(),
-            KEY,
+            &KEY,
         )
         .unwrap();
 
@@ -847,7 +854,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            Session::otp(pad, ledger, KEY),
+            Session::otp(pad, ledger, &KEY),
             Err(OtpError::Mismatch)
         ));
     }
@@ -857,7 +864,7 @@ mod tests {
         let mut tx = Session::otp(
             Pad::from_bytes(vec![0u8; 4], [0x11; 16], Direction::AtoB),
             test_ledger("exh"),
-            KEY,
+            &KEY,
         )
         .unwrap();
 
@@ -905,14 +912,14 @@ mod tests {
         {
             let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
             let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
-            let mut tx = Session::otp(pad, ledger, KEY).unwrap();
+            let mut tx = Session::otp(pad, ledger, &KEY).unwrap();
             tx.seal(1, b"hello").unwrap();
         }
 
         // Restart: fresh pad bytes, same ledger on disk.
         let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
         let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
-        let mut tx = Session::otp(pad, ledger, KEY).unwrap();
+        let mut tx = Session::otp(pad, ledger, &KEY).unwrap();
         let frame = tx.seal(2, b"world").unwrap();
         // Resumed at the high-water mark instead of replaying offset 0.
         assert_eq!(

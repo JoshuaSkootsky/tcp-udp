@@ -19,4 +19,17 @@ fuzz_target!(|data: &[u8]| {
         // A parsed pad must have exactly the length its metadata claims.
         assert_eq!(pad.total_len(), meta.total_len);
     }
+
+    if let Some(request) = tcp_udp::SessionRequest::deserialize(data) {
+        let body = request.serialize().expect("a decoded request re-serializes");
+        assert_eq!(tcp_udp::SessionRequest::deserialize(&body), Some(request));
+    }
+
+    if let Some(response) = tcp_udp::SessionResponse::deserialize(data) {
+        let body = response.serialize();
+        assert_eq!(
+            tcp_udp::SessionResponse::deserialize(&body),
+            Some(response)
+        );
+    }
 });

@@ -1,0 +1,105 @@
+#![allow(dead_code)]
+
+//! Shared helpers for the local UDP demo binaries.
+//!
+//! The demo treats a directory as the out-of-band channel: it contains the
+//! pinned SLH-DSA verifying key, the signed bundle, the KEM secret key, and
+//! both pad files. `provision` creates that directory; the server and client
+//! only ever read it and fail closed if verification fails.
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tcp_udp::bundle::{verify as verify_bundle, SlhDsaShake128s, TrustAnchor, VerifiedBundle};
+use tcp_udp::padfile;
+use tcp_udp::{Direction, Pad, PadMeta};
+
+/// Packet id for demo data frames. Handshake ids are separate.
+pub const DATA_PACKET_ID: u16 = 0x2001;
+
+/// Demo directory from the first argument, `OTP_DEMO_DIR`, or `demo`.
+pub fn data_dir() -> PathBuf {
+    std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("OTP_DEMO_DIR").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("demo"))
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn epoch_path(dir: &Path) -> PathBuf {
+    dir.join("epoch")
+}
+
+fn read_epoch_floor(dir: &Path) -> Result<u64, Box<dyn Error>> {
+    let path = epoch_path(dir);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.len() != 8 {
+        return Err(io_error("epoch file must be exactly 8 bytes"));
+    }
+    Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+}
+
+fn persist_epoch(dir: &Path, epoch: u64) -> Result<(), Box<dyn Error>> {
+    tcp_udp::write_atomic_sync(&epoch_path(dir), &epoch.to_be_bytes())?;
+    Ok(())
+}
+
+fn io_error(message: &str) -> Box<dyn Error> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message.to_string(),
+    ))
+}
+
+/// Loads and verifies the signed bundle, enforcing the persisted epoch floor.
+///
+/// On success the floor is advanced to the accepted epoch, so a later run
+/// rejects an older bundle.
+pub fn load_verified_bundle(dir: &Path) -> Result<VerifiedBundle, Box<dyn Error>> {
+    let anchor_bytes = fs::read(dir.join("anchor.vk"))?;
+    let anchor = TrustAnchor::<SlhDsaShake128s>::from_bytes(&anchor_bytes)?;
+
+    let min_epoch = read_epoch_floor(dir)?;
+    let bundle_bytes = fs::read(dir.join("bundle.otp"))?;
+    let bundle = verify_bundle(&bundle_bytes, &anchor, min_epoch, now())?;
+
+    persist_epoch(dir, bundle.epoch())?;
+    Ok(bundle)
+}
+
+/// Loads one pad file, checks its direction, and checks its signed
+/// commitment before returning it.
+pub fn load_pad(
+    dir: &Path,
+    name: &str,
+    direction: Direction,
+    bundle: &VerifiedBundle,
+) -> Result<(Pad, PadMeta), Box<dyn Error>> {
+    let (pad, meta) = padfile::parse(&fs::read(dir.join(name))?)?;
+    if meta.direction != direction {
+        return Err(io_error("pad direction does not match its file name"));
+    }
+    bundle.check_pad_meta(&meta)?;
+    Ok((pad, meta))
+}
+
+/// Per-role ledger path. Server and client must not share ledger files: each
+/// side independently records what it has burned in each direction.
+pub fn ledger_path(dir: &Path, role: &str, direction: Direction) -> PathBuf {
+    let suffix = match direction {
+        Direction::AtoB => "ab",
+        Direction::BtoA => "ba",
+    };
+    dir.join(format!("{role}_{suffix}.ledger"))
+}

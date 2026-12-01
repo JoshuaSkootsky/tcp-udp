@@ -1,76 +1,122 @@
 // src/client.rs
-use tcp_udp::{kdf, Packet, MAX_DATAGRAM_SIZE};
+//!
+//! UDP initiator for the OTP demo. It verifies the same signed bundle as the
+//! server, performs the KEM handshake, and then sends OTP-required frames.
+
+#[path = "bin/demo/mod.rs"]
+mod demo;
+
+use std::error::Error;
+use std::io::{self, Write};
+
+use tcp_udp::handshake::{initiate, SessionResponse, REQUEST_PACKET_ID, RESPONSE_PACKET_ID};
+use tcp_udp::kem::ClassicMcEliece6960119f;
+use tcp_udp::{Direction, Ledger, Packet, Session, MAX_DATAGRAM_SIZE};
 use tokio::net::UdpSocket;
-use std::io::{self, Write}; // For stdin/stdout interaction
+use tokio::time::{timeout, Duration};
+
+const SERVER_ADDR: &str = "127.0.0.1:8080";
+const HANDSHAKE_TIMEOUT_SECONDS: u64 = 10;
+const REPLY_TIMEOUT_SECONDS: u64 = 10;
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?; // Bind to an ephemeral source port
-    let server_addr = "127.0.0.1:8080"; // know where the server is
+async fn main() -> Result<(), Box<dyn Error>> {
+    let dir = demo::data_dir();
+    let bundle = demo::load_verified_bundle(&dir)?;
+    let params = bundle.handshake_params()?;
 
-    // Per-install salt for Argon2id key derivation; both sides must share
-    // the same salt file contents to interoperate.
-    let salt = kdf::load_or_create_salt(std::path::Path::new("kdf.salt"))?;
+    // The pads are checked against the signed bundle before the handshake, so
+    // a substituted pad file fails closed.
+    let (pad_ab, meta_ab) = demo::load_pad(&dir, "pad_ab.otp", Direction::AtoB, &bundle)?;
+    let (pad_ba, meta_ba) = demo::load_pad(&dir, "pad_ba.otp", Direction::BtoA, &bundle)?;
+    let ledger_ab = Ledger::new(
+        meta_ab.id,
+        Direction::AtoB,
+        demo::ledger_path(&dir, "client", Direction::AtoB),
+    )?;
+    let ledger_ba = Ledger::new(
+        meta_ba.id,
+        Direction::BtoA,
+        demo::ledger_path(&dir, "client", Direction::BtoA),
+    )?;
 
-    println!("UDP Client started. Sending encrypted messages to {}", server_addr);
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.connect(SERVER_ADDR).await?;
+    println!("client started; peer {SERVER_ADDR}");
+
+    let kem = ClassicMcEliece6960119f;
+    let (request, pending) = initiate(
+        &kem,
+        bundle.kem_public_key(),
+        &params,
+        demo::now(),
+        &mut rand::rngs::OsRng,
+    )?;
+
+    let wire = Packet::new(REQUEST_PACKET_ID, request.serialize()?);
+    socket.send(&wire.serialize()?).await?;
+    println!("handshake request sent; waiting for confirmation...");
+
+    let mut buf = [0u8; MAX_DATAGRAM_SIZE];
+    let len = timeout(
+        Duration::from_secs(HANDSHAKE_TIMEOUT_SECONDS),
+        socket.recv(&mut buf),
+    )
+    .await??;
+    let Some(packet) = Packet::deserialize(&buf[..len]) else {
+        return Err("malformed handshake response packet".into());
+    };
+    if packet.id != RESPONSE_PACKET_ID {
+        return Err(format!("unexpected packet id 0x{:04x}", packet.id).into());
+    }
+    let Some(response) = SessionResponse::deserialize(&packet.payload) else {
+        return Err("malformed handshake response".into());
+    };
+    let keys = pending.finish(&response)?;
+    println!("handshake confirmed");
+
+    // From here on, failures are protocol errors, not configuration errors.
+    let mut send = Session::otp(pad_ab, ledger_ab, keys.a_to_b())?;
+    let mut recv = Session::otp(pad_ba, ledger_ba, keys.b_to_a())?;
+    let mut seq = 0u64;
 
     loop {
-        let mut plaintext_input = String::new();
-        print!("\nEnter plaintext message (or 'quit' to exit): ");
+        let mut input = String::new();
+        print!("\nmessage (or 'quit'): ");
         io::stdout().flush()?;
-        io::stdin().read_line(&mut plaintext_input)?;
-        let plaintext = plaintext_input.trim();
-
-        if plaintext.eq_ignore_ascii_case("quit") {
-            println!("Exiting client.");
+        if io::stdin().read_line(&mut input)? == 0 {
+            break;
+        }
+        let text = input.trim();
+        if text.eq_ignore_ascii_case("quit") {
             break;
         }
 
-        let mut password_input = String::new();
-        print!("Enter encryption password: ");
-        io::stdout().flush()?;
-        io::stdin().read_line(&mut password_input)?;
-        let password = password_input.trim();
+        seq += 1;
+        let frame = send.seal(seq, text.as_bytes())?;
+        let wire = Packet::new(demo::DATA_PACKET_ID, frame);
+        socket.send(&wire.serialize()?).await?;
 
-        println!("Encrypting message...");
-        match Packet::encrypt_payload(password, &salt, plaintext.as_bytes()) {
-            Ok(encrypted_msg) => {
-                println!("Encryption successful!");
-                println!("- Nonce (hex): {}", hex::encode(&encrypted_msg.nonce));
-                println!("- Ciphertext+Tag (hex): {}", hex::encode(&encrypted_msg.ciphertext_with_tag));
-
-                // Serialize the EncryptedMessage into the payload of a Packet
-                let packet_payload = encrypted_msg.serialize();
-                // Use packet ID 1 to signify an encrypted message
-                let packet_to_send = Packet::new(1, packet_payload);
-
-                println!("Sending packet to server...");
-                socket.send_to(&packet_to_send.serialize().expect("user message fits in a packet"), server_addr).await?;
-                println!("Packet sent. Waiting for response...");
-
-                let mut buf = [0u8; MAX_DATAGRAM_SIZE];
-                match socket.recv_from(&mut buf).await {
-                    Ok((len, _addr)) => {
-                        if let Some(response_packet) = Packet::deserialize(&buf[..len]) {
-                            match response_packet.id {
-                                2 => println!("Server response (Decryption Success): {}", String::from_utf8_lossy(&response_packet.payload)),
-                                3 => println!("Server response (Decryption Failed): {}", String::from_utf8_lossy(&response_packet.payload)),
-                                4 => println!("Server response (Error): {}", String::from_utf8_lossy(&response_packet.payload)),
-                                _ => println!("Server response (Other ID {}): {:?}", response_packet.id, response_packet.payload),
-                            }
-                        } else {
-                            println!("Error: Could not deserialize server response packet.");
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("Error receiving response from server: {}", e);
+        match timeout(
+            Duration::from_secs(REPLY_TIMEOUT_SECONDS),
+            socket.recv(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(len)) => match Packet::deserialize(&buf[..len]) {
+                Some(packet) if packet.id == demo::DATA_PACKET_ID => {
+                    match recv.open(&packet.payload) {
+                        Ok(reply) => println!("reply: {}", String::from_utf8_lossy(&reply)),
+                        Err(e) => eprintln!("reply rejected: {e}"),
                     }
                 }
+                _ => eprintln!("unexpected reply packet"),
             },
-            Err(e) => {
-                eprintln!("Error encrypting message: {}", e);
-            }
+            Ok(Err(e)) => eprintln!("receive error: {e}"),
+            Err(_) => eprintln!("timed out waiting for a reply"),
         }
     }
+
+    println!("client exiting");
     Ok(())
 }

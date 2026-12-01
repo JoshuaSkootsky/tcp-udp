@@ -740,6 +740,8 @@ mod tests {
     struct Fixture {
         vk_bytes: Vec<u8>,
         otp_bundle: Vec<u8>,
+        /// Secret key matching the public key inside `otp_bundle`.
+        kem_secret: crate::kem::SecretKey,
     }
 
     fn fixture() -> &'static Fixture {
@@ -747,11 +749,14 @@ mod tests {
         FIXTURE.get_or_init(|| {
             let (sk, vk) = SlhDsaShake128f::generate(&mut OsRng);
             let vk_bytes = SlhDsaShake128f::verifying_key_to_bytes(&vk);
-            let spec = otp_spec();
+            let kem = crate::kem::InsecureTestKem;
+            let (kem_public, kem_secret) = crate::kem::Kem::generate(&kem, &mut OsRng).unwrap();
+            let spec = otp_spec_with_public_key(kem_public.as_bytes().to_vec());
             let otp_bundle = sign::<SlhDsaShake128f>(&sk, &spec).unwrap();
             Fixture {
                 vk_bytes,
                 otp_bundle,
+                kem_secret,
             }
         })
     }
@@ -761,10 +766,14 @@ mod tests {
     }
 
     fn otp_spec() -> BundleSpec {
+        otp_spec_with_public_key(vec![0x42; 32])
+    }
+
+    fn otp_spec_with_public_key(kem_public_key: Vec<u8>) -> BundleSpec {
         BundleSpec {
             profile: Profile::OtpRequired,
             kem_algorithm: ALG_INSECURE_TEST,
-            kem_public_key: vec![0x42; 32],
+            kem_public_key,
             pad_ab: PadRef {
                 id: AB_ID,
                 direction: Direction::AtoB,
@@ -836,10 +845,72 @@ mod tests {
     }
 
     #[test]
+    fn signed_bundle_drives_handshake_and_otp_session() {
+        use crate::handshake::{initiate, respond, ReplayCache, DEFAULT_MAX_CLOCK_SKEW};
+        use crate::kem::InsecureTestKem;
+        use crate::ledger::Ledger;
+        use crate::otp::Session;
+        use crate::pad::Pad;
+
+        const NOW: u64 = 1_800_000_000;
+
+        let fixture = fixture();
+        let kem = InsecureTestKem;
+        let bundle = verify(&fixture.otp_bundle, &anchor(), EPOCH, 0).unwrap();
+        let params = bundle.handshake_params().unwrap();
+        let mut rng = OsRng;
+
+        let (request, pending) =
+            initiate(&kem, bundle.kem_public_key(), &params, NOW, &mut rng).unwrap();
+        let mut cache = ReplayCache::default();
+        let (response, server_keys) = respond(
+            &kem,
+            &fixture.kem_secret,
+            &params,
+            &request,
+            NOW,
+            DEFAULT_MAX_CLOCK_SKEW,
+            &mut cache,
+            &mut rng,
+        )
+        .unwrap();
+        let client_keys = pending.finish(&response).unwrap();
+
+        let ledger = |tag: &str, direction| {
+            Ledger::new(
+                match direction {
+                    Direction::AtoB => AB_ID,
+                    Direction::BtoA => BA_ID,
+                },
+                direction,
+                std::env::temp_dir().join(format!("bundle_stack_{}_{tag}", std::process::id())),
+            )
+            .unwrap()
+        };
+
+        let mut tx = Session::otp(
+            Pad::from_bytes(vec![0x33; 4096], AB_ID, Direction::AtoB),
+            ledger("tx", Direction::AtoB),
+            client_keys.a_to_b(),
+        )
+        .unwrap();
+        let mut rx = Session::otp(
+            Pad::from_bytes(vec![0x33; 4096], AB_ID, Direction::AtoB),
+            ledger("rx", Direction::AtoB),
+            server_keys.a_to_b(),
+        )
+        .unwrap();
+
+        let frame = tx.seal(1, b"bundle to session").unwrap();
+        assert_eq!(rx.open(&frame).unwrap(), b"bundle to session");
+    }
+
+    #[test]
     fn golden_file_header_layout() {
         let bytes = &fixture().otp_bundle;
         let anchor = anchor();
-        let spec = otp_spec();
+        let verified = verify(bytes, &anchor, EPOCH, 0).unwrap();
+        let spec = otp_spec_with_public_key(verified.kem_public_key().as_bytes().to_vec());
         let manifest = encode_manifest(&spec);
 
         assert_eq!(&bytes[..4], MAGIC);

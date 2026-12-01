@@ -1,116 +1,208 @@
 # tcp-udp
 
-This repository contains a demonstration UDP packet communication in Rust using `tokio`.
+A small Rust datagram toolkit and demo with a one-time-pad confidentiality
+layer, AES-256-GCM integrity, a code-based KEM handshake, and an SLH-DSA
+signed trust bundle.
 
+There is exactly one wire format and one size cap:
 
-## In Action
-
-Client view:
-
-![image](https://github.com/user-attachments/assets/366778be-6dda-490f-8bf4-20cbc50cef5b)
-
-Server view:
-
-![image](https://github.com/user-attachments/assets/98d8b742-1777-4481-a715-1e3684bb7460)
-
-
-## Overview
-
-The `tcp_udp` crate defines a `Packet` structure that can be serialized and deserialized for datagram transmission. There is one wire format (`[id][payload]`) and one size cap (`MAX_DATAGRAM_SIZE = 1200`); callers pass the serialized bytes to a `tokio::net::UdpSocket`.
-
-The `main.rs` example demonstrates a UDP server that:
-1. Listens for incoming UDP packets.
-2. Deserializes the received packets.
-3. Prints the packet ID and payload.
-4. Sends an "echo" packet back to the sender.
-5. Sends a heartbeat message every 5 seconds.
-
-## Project Structure
-
-- `src/lib.rs`: Defines the `Packet` struct and its datagram codec plus AES-256-GCM payload encryption.
-- `src/main.rs`: Contains the main application logic, implementing a UDP server.
-- `src/client.rs`: a client for sending encrypted messages (Run with `$ cargo run --bin client`)
-
-## Packet Structure
-
-The `Packet` struct has the following fields:
-
-- `id`: A `u16` representing the packet's identifier.
-- `payload`: A `Vec<u8>` containing the packet's data.
-
-### Serialization and Deserialization
-
-- `serialize()`: Converts a `Packet` into a byte vector. The format is `[id (2 bytes)] + [payload]`. It fails with `PacketError::DatagramTooLarge` if the result would exceed `MAX_DATAGRAM_SIZE`.
-- `deserialize()`: Converts a byte slice back into a `Packet`. Inputs shorter than the 2-byte id or larger than `MAX_DATAGRAM_SIZE` are rejected.
-
-### Network Operations
-
-There are no transport helpers. A datagram transport supplies the frame boundary, so the caller sends the serialized bytes directly:
-
-```rust
-let bytes = packet.serialize()?;
-socket.send_to(&bytes, peer).await?;
+```text
+Packet = [id: u16 BE][payload]
+MAX_DATAGRAM_SIZE = 1200
 ```
 
-## Getting Started
+## What this is
 
-### Prerequisites
+* **OTP profile (default).** Plaintext is bucketed to 64/256/1024 bytes, XORed
+  with pad material, then sealed with AES-256-GCM. The pad is the
+  information-theoretic confidentiality layer; the AEAD provides
+  computational integrity. The AEAD tag is verified **before** the pad is
+  claimed or consumed, so a forged frame burns zero pad.
+* **AEAD-only profile.** Same framing and handshake without a pad. This is a
+  convenience mode, not information-theoretically secure.
+* **Code-based KEM only.** Session keys come from Classic McEliece
+  `mceliece6960119f` either directly or mixed through KMAC256. There is no
+  lattice assumption in the critical path.
+* **Signed out-of-band bundle.** The KEM public key, both pad commitments,
+  epoch, and expiry are signed with SLH-DSA (FIPS 205). Verification happens
+  before the manifest is parsed; a bundle that fails the signature check or
+  the caller's epoch/expiry policy is never used.
 
-- Rust and Cargo: If you don't have Rust installed, you can get it from [rustup.rs](https://rustup.rs/).
+## Architecture
 
-### Running the UDP Server Example
+```text
+provision  ->  bundle.otp (SLH-DSA-signed manifest)
+               anchor.vk   (pinned verifying key)
+               kem.pk/sk   (Classic McEliece)
+               pad_ab/ba   (committed pads)
+                    |
+                    v
+client  -- SessionRequest (KEM ciphertext) -->  server
+client  <-- SessionResponse (confirmation)  --  server
+                    |
+                    v
+client  -- OTP-required data frame --------  server
+client  <-- OTP-required echo frame -------  server
+```
 
-1. **Clone the repository:**
+* `src/bundle.rs`: signed manifest format, verification, epoch/expiry policy.
+* `src/kem.rs`: `Kem` trait and the Classic McEliece backend.
+* `src/kmac.rs`: SP 800-185 KMAC256 over cSHAKE256 (NIST vector tested).
+* `src/handshake.rs`: two-datagram handshake, transcript binding, replay cache.
+* `src/otp.rs`: `Session`, bucketing, nonce derivation, replay window.
+* `src/pad.rs`, `src/padfile.rs`, `src/ledger.rs`: burn-once pad, committed pad
+  file, burned-range ledger with atomic persistence.
+* `src/entropy.rs`: OS/hwrng mix with health tests and HKDF conditioning.
+* `src/main.rs`, `src/client.rs`: UDP demo; `src/bin/provision.rs`: demo setup.
 
-   ```bash
-   git clone <repository_url>
-   cd <repository_name>
-   ```
+### Handshake
 
-2. **Run the example:**
+The initiator encapsulates to the responder key pinned in the signed bundle and
+sends a `SessionRequest`. The responder decapsulates, derives keys, and returns
+a `SessionResponse` carrying a confirmation tag. Because Classic McEliece uses
+implicit rejection (a bad ciphertext yields a pseudorandom secret rather than an
+error), the confirmation tag is the actual authentication check.
 
-   ```bash
-   cargo run
-   ```
+KMAC256 is keyed by the KEM shared secret and absorbs a length-prefixed
+transcript containing the version, algorithm id, profile, pinned public-key
+fingerprint, both pad ids, both nonces, the timestamp, and the KEM ciphertext.
+Direction keys and the confirmation tag use separate customization strings.
 
-   This will start the UDP server listening on `127.0.0.1:8080`. You will see heartbeat messages in the console.
+## Threat model and failure limits
 
-### Testing the UDP Server
+| Layer | Assumption | If the assumption fails |
+| --- | --- | --- |
+| Pad XOR | Pad is never reused; pad stays secret | Reused ranges lose confidentiality |
+| AES-256-GCM | AES-GCM is secure | Forged frames; integrity loss. Pad confidentiality survives, but an attacker can force pad burn |
+| Classic McEliece | Code-based hardness | Integrity and availability loss: an attacker can force pad burn. **Not** a confidentiality break |
+| KMAC256 | Keccak is secure | Session key recovery, hence integrity loss; pad confidentiality survives |
+| SLH-DSA bundle | Hash-based signatures and a pinned anchor key | Total compromise: an attacker can substitute their KEM key and pad commitments |
+| Entropy source | hwrng/OS entropy is unpredictable | Pad/key predictability; confidentiality and integrity loss |
+| Ledger | Local storage integrity | Rollback or tail truncation can replay spent ranges |
 
-You can use a tool like `netcat` (or `nc`) or write a simple client to send UDP packets to the server.
+The important asymmetry: a KEM break costs integrity and availability, not OTP
+confidentiality. Recovery from any integrity failure is a fresh signed bundle
+and a fresh pad pair.
 
-**Example using `netcat`:**
+### Accepted limitations
 
-Open another terminal and send a message:
+* **No forward secrecy against KEM key compromise.** Recorded handshakes can be
+  decapsulated with the long-term Classic McEliece secret key. The pad remains
+  the confidentiality layer for payloads; the AEAD-only profile has no such
+  hedge.
+* **Replay cache is in-memory and per-process.** A restarted responder may accept
+  an old request inside the clock-skew window, but the fresh responder nonce
+  still produces a fresh session key. Durable replay protection must live above
+  the handshake.
+* **Timestamps are anti-DoS filters.** They need only loose clock agreement and
+  are not authentication.
+* **Ledger rollback needs a hardware monotonic counter.** Truncation of final
+  frames is indistinguishable from "nothing more was sent" without an
+  end-of-stream marker or frame-count binding; neither is implemented.
+* **Bundle freshness is caller policy.** A signature proves authenticity, not
+  freshness. `verify` takes a persisted `min_epoch` and optional expiry and
+  fails closed.
+
+### Post-quantum status (late 2026)
+
+* Classic McEliece was standardized in ISO/IEC 18033-2 Amd 2 (June 2026), but
+  BSI's September 2026 guidance advises against new deployments pending a
+  TR-02102-1 revision (Goppa distinguisher/key-recovery work, ePrint 2026/1630;
+  the cost model is disputed). This repository keeps it behind the `Kem` trait
+  so the backend can be swapped without touching the wire transcript.
+* HQC was selected in March 2025 for FIPS 207; no draft was available as of
+  November 2026. It is the intended second backend. Its ~4.5 KB ciphertext
+  would need datagram reassembly, which is why it is not in the critical path
+  yet.
+* SLH-DSA is final (FIPS 205). The `slh-dsa` crate is active but unaudited;
+  treat that as dependency risk, not a reason to skip verification. SHAKE-128s
+  is the demo/anchor set; SHAKE-128f exists for fast tests.
+
+## Demo
+
+Provision a directory once. Signing with SHAKE-128s is a provisioning
+operation, so use `--release`:
 
 ```bash
-echo -n -e "\x00\x01Hello" | nc -u 127.0.0.1 8080
+cargo run --release --bin provision -- demo 65536
 ```
 
-- `\x00\x01`: Represents the 2-byte packet ID (here, `1` in big-endian).
-- `Hello`: Is the payload.
-
-The server will then print something
-
-### Rust Ecosystem
-
-To update rust:
-
-```
-rustup self update
-```
-
-Then run:
-
-```
-rustup update
-```
-
-Then try:
+Start the responder:
 
 ```bash
-cargo clean
-cargo build
-cargo run
+cargo run --bin tcp-udp -- demo
 ```
 
+In another terminal, start the initiator:
+
+```bash
+cargo run --bin client -- demo
+```
+
+The client prints replies from the server. Each run resumes from the persisted
+ledger high-water mark, so restarting does not reuse pad material. The demo
+keeps both roles on one machine and uses separate per-role ledger files; in a
+real deployment the anchor key, KEM secret key, pads, and ledgers live on
+separate hosts with appropriate file permissions.
+
+`provision` writes:
+
+| File | Contents |
+| --- | --- |
+| `anchor.vk` | Pinned SLH-DSA verifying key |
+| `anchor.sk` | SLH-DSA signing key (provisioning only) |
+| `kem.pk` / `kem.sk` | Classic McEliece keypair |
+| `pad_ab.otp` / `pad_ba.otp` | Committed pad files, one per direction |
+| `bundle.otp` | Signed manifest |
+| `epoch` | Rollback floor, advanced on every accepted bundle |
+
+## Bundle file format
+
+```text
+[4]  "OTPB"
+[1]  file version
+[2]  signature algorithm id
+[32] signer verifying-key fingerprint (SHA-256)
+[4]  manifest length
+[manifest]
+[4]  signature length
+[signature]
+```
+
+Manifest:
+
+```text
+[1]  manifest version
+[1]  profile
+[2]  KEM algorithm id
+[4]  public-key length
+[public key]
+[pad A->B reference: id 16, direction 1, total_len 8, commitment 32]
+[pad B->A reference: id 16, direction 1, total_len 8, commitment 32]
+[8]  epoch
+[8]  expires_at (0 = no expiry)
+```
+
+## Testing
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+The SHAKE-128s signing test is ignored in debug because signing takes minutes:
+
+```bash
+cargo test --release -- --ignored
+```
+
+The decoder fuzz target covers the datagram codec, pad files, both handshake
+messages, and the bundle verifier:
+
+```bash
+cargo fuzz run decode   # requires nightly and cargo-fuzz
+```
+
+## License
+
+See the repository for license information.

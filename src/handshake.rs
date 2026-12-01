@@ -60,9 +60,7 @@ use rand::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::kem::{
-    Ciphertext, Kem, KemError, PublicKey, SecretKey, SharedSecret, ALG_CLASSIC_MCELIECE_6960119F,
-};
+use crate::kem::{ciphertext_len, Ciphertext, Kem, KemError, PublicKey, SecretKey, SharedSecret};
 use crate::kmac::kmac256;
 use crate::otp::Profile;
 use crate::PACKET_HEADER_LEN;
@@ -163,21 +161,6 @@ impl std::error::Error for HandshakeError {}
 impl From<KemError> for HandshakeError {
     fn from(e: KemError) -> Self {
         Self::Kem(e)
-    }
-}
-
-/// Ciphertext length for a known algorithm id, or `None` if unsupported.
-///
-/// The insecure test id is accepted only in test builds or with the
-/// `test-kem` feature, so a production decoder rejects it as unknown.
-fn ciphertext_len(algorithm: u16) -> Option<usize> {
-    match algorithm {
-        ALG_CLASSIC_MCELIECE_6960119F => {
-            Some(<crate::kem::ClassicMcEliece6960119f as Kem>::CIPHERTEXT_LEN)
-        }
-        #[cfg(any(test, feature = "test-kem"))]
-        crate::kem::ALG_INSECURE_TEST => Some(<crate::kem::InsecureTestKem as Kem>::CIPHERTEXT_LEN),
-        _ => None,
     }
 }
 
@@ -733,7 +716,7 @@ pub fn respond<K: Kem, R: RngCore + CryptoRng>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kem::InsecureTestKem;
+    use crate::kem::{InsecureTestKem, ALG_CLASSIC_MCELIECE_6960119F};
     use crate::ledger::Ledger;
     use crate::pad::{Direction, Pad};
     use crate::Session;

@@ -15,6 +15,8 @@ chrono = "0.4"
 # Key establishment (code-based; no lattice assumption)
 classic-mceliece-rust = { version = "3.1", features = ["mceliece6960119f"] }
 
+# Long-lived signing for out-of-band bundles (FIPS 205)
+slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }
 # Encryption
 aes-gcm = "0.10"
 # KMAC256 combiner for the session handshake (SP 800-185)

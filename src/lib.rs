@@ -12,6 +12,7 @@
 //! above this codec, and a datagram transport gets its length from the socket
 //! boundary.
 
+pub mod bundle;
 pub mod entropy;
 pub mod fsutil;
 pub mod handshake;
@@ -23,6 +24,10 @@ pub mod otp;
 pub mod pad;
 pub mod padfile;
 
+pub use bundle::{
+    sign as sign_bundle, verify as verify_bundle, BundleError, BundleSpec, PadRef,
+    SignatureScheme, SlhDsaShake128f, SlhDsaShake128s, TrustAnchor, VerifiedBundle,
+};
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
 pub use handshake::{

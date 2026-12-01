@@ -52,6 +52,32 @@ pub const ALG_INSECURE_TEST: u16 = 0xFFFF;
 /// Every backend used here produces a 32-byte shared secret.
 pub const SHARED_SECRET_LEN: usize = 32;
 
+/// Encoded public-key length for a known algorithm id.
+///
+/// The insecure test id is accepted only in test builds or with the
+/// `test-kem` feature.
+pub fn public_key_len(algorithm: u16) -> Option<usize> {
+    match algorithm {
+        ALG_CLASSIC_MCELIECE_6960119F => Some(ClassicMcEliece6960119f::PUBLIC_KEY_LEN),
+        #[cfg(any(test, feature = "test-kem"))]
+        ALG_INSECURE_TEST => Some(InsecureTestKem::PUBLIC_KEY_LEN),
+        _ => None,
+    }
+}
+
+/// Ciphertext length for a known algorithm id.
+///
+/// The insecure test id is accepted only in test builds or with the
+/// `test-kem` feature.
+pub fn ciphertext_len(algorithm: u16) -> Option<usize> {
+    match algorithm {
+        ALG_CLASSIC_MCELIECE_6960119F => Some(ClassicMcEliece6960119f::CIPHERTEXT_LEN),
+        #[cfg(any(test, feature = "test-kem"))]
+        ALG_INSECURE_TEST => Some(InsecureTestKem::CIPHERTEXT_LEN),
+        _ => None,
+    }
+}
+
 /// Errors returned by a [`Kem`] backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KemError {

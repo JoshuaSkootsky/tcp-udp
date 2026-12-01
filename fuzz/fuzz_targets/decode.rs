@@ -21,15 +21,22 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Some(request) = tcp_udp::SessionRequest::deserialize(data) {
-        let body = request.serialize().expect("a decoded request re-serializes");
+        let body = request
+            .serialize()
+            .expect("a decoded request re-serializes");
         assert_eq!(tcp_udp::SessionRequest::deserialize(&body), Some(request));
     }
 
     if let Some(response) = tcp_udp::SessionResponse::deserialize(data) {
         let body = response.serialize();
-        assert_eq!(
-            tcp_udp::SessionResponse::deserialize(&body),
-            Some(response)
-        );
+        assert_eq!(tcp_udp::SessionResponse::deserialize(&body), Some(response));
+    }
+
+    // Bundle parsing is signature-gated in production. Fuzzing the verifier
+    // with a fixed zero key still exercises the header and length checks that
+    // run before any signature work. A 32-byte all-zero key is structurally
+    // valid for SHAKE-128f, so it is a usable (if untrusted) anchor.
+    if let Ok(anchor) = tcp_udp::TrustAnchor::<tcp_udp::SlhDsaShake128f>::from_bytes(&[0u8; 32]) {
+        let _ = tcp_udp::verify_bundle(data, &anchor, 0, 0);
     }
 });

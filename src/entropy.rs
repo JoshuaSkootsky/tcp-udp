@@ -94,18 +94,12 @@ impl EntropySource {
         match self.hwrng.as_mut() {
             Some(f) => {
                 if f.read_exact(&mut raw).is_err() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "hwrng read failed",
-                    ));
+                    return Err(std::io::Error::other("hwrng read failed"));
                 }
                 // Test the hardware stream before the CSPRNG can mask a
                 // stuck source.
                 if !self.health_check(&raw) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "entropy health test failed",
-                    ));
+                    return Err(std::io::Error::other("entropy health test failed"));
                 }
             }
             None => rand::rngs::OsRng.fill_bytes(&mut raw),
@@ -135,7 +129,7 @@ impl EntropySource {
         let hk = Hkdf::<Sha256>::new(None, &ikm);
         let mut seed = [0u8; 32];
         hk.expand(HKDF_INFO, &mut seed)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "hkdf expand failed"))?;
+            .map_err(|_| std::io::Error::other("hkdf expand failed"))?;
         ikm.zeroize();
 
         self.drbg = ChaCha20Rng::from_seed(seed);

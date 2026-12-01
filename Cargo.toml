@@ -3,9 +3,17 @@ name = "tcp-udp"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Deterministic, deliberately insecure KEM for CI only. Never enable in a
+# production build: it provides no security whatsoever.
+test-kem = []
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 chrono = "0.4"
+
+# Key establishment (code-based; no lattice assumption)
+classic-mceliece-rust = { version = "3.1", features = ["mceliece6960119f"] }
 
 # Encryption
 aes-gcm = "0.10"

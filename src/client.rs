@@ -2,7 +2,6 @@
 use tcp_udp::{kdf, Packet, MAX_DATAGRAM_SIZE};
 use tokio::net::UdpSocket;
 use std::io::{self, Write}; // For stdin/stdout interaction
-use hex; // For converting bytes to hex for display
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {

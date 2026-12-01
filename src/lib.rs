@@ -15,6 +15,7 @@
 pub mod entropy;
 pub mod fsutil;
 pub mod kdf;
+pub mod kem;
 pub mod ledger;
 pub mod otp;
 pub mod pad;
@@ -22,6 +23,9 @@ pub mod padfile;
 
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
+pub use kem::{
+    Ciphertext, ClassicMcEliece6960119f, Kem, KemError, PublicKey, SecretKey, SharedSecret,
+};
 pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
 pub use otp::{
     OtpError, Profile, Session, AEAD_ONLY_MAX_PLAINTEXT, OTP_BUCKETS, OTP_MAX_PLAINTEXT,

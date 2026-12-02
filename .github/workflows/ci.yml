@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit and integration tests
+        run: cargo test --all-targets
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build demo binaries
+        run: cargo build --bins
+
+  release-sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # SHAKE-128s signing takes minutes in debug, so the anchor KAT is
+      # release-only. This is the test that would catch a broken SLH-DSA
+      # parameter set before provisioning.
+      - name: Release-only SLH-DSA test
+        run: cargo test --release -- --ignored
+
+  fuzz-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # The fuzz target is part of the decoder contract even when the
+      # nightly fuzzer is not running.
+      - name: Build decoder fuzz target
+        run: cargo build --manifest-path fuzz/Cargo.toml --bin decode
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+
+      # Decoders are pure, so Miri needs no isolation. Ledger and PadSource
+      # touch the filesystem; disable isolation for those, and the fsutil
+      # shim skips directory fsync under the interpreter.
+      - name: Miri decoders
+        run: cargo +nightly miri test --lib packet_ -- --test-threads=1
+
+      - name: Miri ledger and PadSource
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          cargo +nightly miri test --lib ledger::tests -- --test-threads=1
+          cargo +nightly miri test --lib padsource::tests -- --test-threads=1

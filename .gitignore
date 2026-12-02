@@ -1,2 +1,4 @@
 /target
 /kdf.salt
+/fuzz/corpus
+/fuzz/artifacts

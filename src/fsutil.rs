@@ -46,7 +46,7 @@ where
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     let d = fs::File::open(dir)?;
     d.sync_all()
@@ -55,8 +55,9 @@ fn sync_parent_dir(dir: &Path) -> io::Result<()> {
 /// Directory fsync is not portable to every platform. On non-Unix targets
 /// the file data and rename are still durable, but the directory entry may
 /// not be; callers that need the stronger guarantee must use a platform with
-/// directory fsync.
-#[cfg(not(unix))]
+/// directory fsync. Miri models file I/O but not directory fsync, so the
+/// interpreter path skips it; this is test-only and not a production build.
+#[cfg(any(not(unix), miri))]
 fn sync_parent_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }

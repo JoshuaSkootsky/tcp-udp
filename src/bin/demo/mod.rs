@@ -106,6 +106,39 @@ pub fn load_auth_secret(dir: &Path) -> Result<[u8; 32], Box<dyn Error>> {
     Ok(secret)
 }
 
+/// Prints the identity values both peers must compare out of band.
+///
+/// This is the human step that closes the MITM window during pad exchange:
+/// both operators print these values, compare them, and **refuse to send on
+/// any mismatch**. The values are pinned by the SLH-DSA signature (the
+/// signature check makes the software refuse a tampered bundle), but a
+/// signature cannot tell you whether you were *handed the attacker's
+/// legitimate bundle in the first place* — only comparison with the peer can.
+pub fn print_identity(dir: &Path, bundle: &VerifiedBundle) -> Result<(), Box<dyn Error>> {
+    let anchor = TrustAnchor::<SlhDsaShake128s>::from_bytes(&fs::read(dir.join("anchor.vk"))?)?;
+    println!("identity (compare with peer, refuse to send on mismatch):");
+    println!(
+        "  anchor fingerprint:  {}",
+        hex::encode(anchor.fingerprint())
+    );
+    println!(
+        "  KEM key fingerprint: {}",
+        hex::encode(bundle.kem_public_key().fingerprint())
+    );
+    println!("  pad A->B id:         {}", hex::encode(bundle.pad_ab().id));
+    println!(
+        "  pad A->B commitment: {}",
+        hex::encode(bundle.pad_ab().commitment)
+    );
+    println!("  pad B->A id:         {}", hex::encode(bundle.pad_ba().id));
+    println!(
+        "  pad B->A commitment: {}",
+        hex::encode(bundle.pad_ba().commitment)
+    );
+    println!("  epoch:               {}", bundle.epoch());
+    Ok(())
+}
+
 /// Per-role ledger path. Server and client must not share ledger files: each
 /// side independently records what it has burned in each direction.
 pub fn ledger_path(dir: &Path, role: &str, direction: Direction) -> PathBuf {

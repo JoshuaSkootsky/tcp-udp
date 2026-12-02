@@ -18,6 +18,7 @@ use std::fs;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use tcp_udp::bundle::{sign as sign_bundle, BundleSpec, PadRef, SignatureScheme, SlhDsaShake128s};
 use tcp_udp::kem::{ClassicMcEliece6960119f, Kem};
 use tcp_udp::padfile;
@@ -129,5 +130,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  pad size: {pad_size} bytes per direction");
     println!("  epoch:    {epoch}");
     println!("  bundle:   {} bytes", bundle.len());
+    // The out-of-band identity this peer must compare with the other peer.
+    let anchor_fp = Sha256::digest(SlhDsaShake128s::verifying_key_to_bytes(&anchor_vk));
+    println!(
+        "  anchor fingerprint:  {}",
+        hex::encode::<[u8; 32]>(anchor_fp.into())
+    );
+    println!(
+        "  KEM key fingerprint: {}",
+        hex::encode(spec.kem_public_key.fingerprint())
+    );
+    println!("  pad A->B commitment: {}", hex::encode(ab_commitment));
+    println!("  pad B->A commitment: {}", hex::encode(ba_commitment));
     Ok(())
 }

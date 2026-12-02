@@ -576,9 +576,13 @@ impl Session {
 
     /// Opens a sealed frame.
     ///
+    /// Ordering for the OTP profile: a **spent-range check first** (a cheap
+    /// in-memory scan — a range the ledger has already retired is a replay
+    /// regardless of the tag, and rejecting it costs no AES-GCM work), then
+    /// AEAD verification, then the sliding window, then the durable claim.
     /// AEAD verification happens before any pad byte is touched, so forged
-    /// frames burn zero pad. Replay is rejected by the sliding window and
-    /// again by the ledger's spent-range check.
+    /// frames burn zero pad; replay is therefore rejected three times over
+    /// (spent range, window, ledger overlap).
     pub fn open(&mut self, frame: &[u8]) -> Result<Vec<u8>, OtpError> {
         if self.failed {
             return Err(OtpError::SessionFailed);
@@ -630,23 +634,39 @@ impl Session {
             padded_u32,
         );
 
-        // 1. Authenticate first. A forged frame consumes zero pad.
-        let mut masked = self
-            .cipher
-            .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
-            .map_err(|_| OtpError::Auth)?;
-
-        // 2. Sliding replay window over seq (allows UDP reordering).
-        if !self.replay.accept(seq) {
-            return Err(OtpError::Replay);
-        }
-
         match profile {
             Profile::OtpRequired => {
                 let offset_usize = usize::try_from(offset)
                     .map_err(|_| OtpError::Malformed("pad offset overflow"))?;
 
-                // 3. `retire_at` durably claims the spent range before
+                // 1. Cheap spent-range check before any AEAD work: a range
+                //    the ledger has already retired is a replay no matter
+                //    what the tag says, and rejecting it here costs a range
+                //    scan instead of an AES-GCM invocation. Offsets are
+                //    public on the wire, so this leaks nothing.
+                if self
+                    .pad_source
+                    .as_ref()
+                    .map(|s| s.is_retired(offset_usize, padded_len))
+                    .unwrap_or(false)
+                {
+                    return Err(OtpError::Replay);
+                }
+
+                // 2. Authenticate. A forged frame consumes zero pad.
+                let mut masked = self
+                    .cipher
+                    .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
+                    .map_err(|_| OtpError::Auth)?;
+
+                // 3. Sliding replay window over seq (allows UDP
+                //    reordering). Bounded: a fixed 64-entry bitmap, not a
+                //    growable structure.
+                if !self.replay.accept(seq) {
+                    return Err(OtpError::Replay);
+                }
+
+                // 4. `retire_at` durably claims the spent range before
                 //    reading any pad byte. The ledger is the authoritative
                 //    pad-side replay check.
                 let pad_bytes = match self
@@ -666,11 +686,20 @@ impl Session {
                 };
                 xor_in_place(&mut masked, &pad_bytes);
                 masked.truncate(len_usize);
+                Ok(masked)
             }
-            Profile::AeadOnly => {}
+            Profile::AeadOnly => {
+                // Authenticate, then window. No pad to consult first.
+                let masked = self
+                    .cipher
+                    .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
+                    .map_err(|_| OtpError::Auth)?;
+                if !self.replay.accept(seq) {
+                    return Err(OtpError::Replay);
+                }
+                Ok(masked)
+            }
         }
-
-        Ok(masked)
     }
 }
 
@@ -897,19 +926,34 @@ mod tests {
         };
 
         let frame1 = seal_with(&[1u8; 16]);
-        let frame2 = seal_with(&[2u8; 16]);
+        // Give session 2's sender a head start on the same pad so its frame
+        // lands on an offset the receiver has *not* retired: that isolates
+        // the AAD binding (an already-retired offset would be rejected by
+        // the cheap spent-range check before AEAD even runs).
+        let mut tx2 = Session::otp_with_session(
+            Pad::from_bytes(vec![0x5A; 2048], id, Direction::AtoB),
+            ledger("tx2"),
+            &KEY,
+            &[2u8; 16],
+        )
+        .unwrap();
+        tx2.seal(1, b"warmup").unwrap();
+        let frame2 = tx2.seal(2, b"bound").unwrap();
 
         let mut rx = Session::otp_with_session(
-            Pad::from_bytes(vec![0x5A; 1024], id, Direction::AtoB),
+            Pad::from_bytes(vec![0x5A; 2048], id, Direction::AtoB),
             ledger("rx"),
             &KEY,
             &[1u8; 16],
         )
         .unwrap();
         assert_eq!(rx.open(&frame1).unwrap(), b"bound");
+        // Same key, same pad, different session id: the AEAD associated data
+        // binds the session, so authentication fails and nothing is burned.
+        let before = rx.pad_remaining().unwrap();
         assert!(matches!(rx.open(&frame2), Err(OtpError::Auth)));
-        // The rejected frame burned nothing.
-        assert!(rx.ledger_ranges().unwrap().len() == 1);
+        assert_eq!(rx.pad_remaining().unwrap(), before);
+        assert_eq!(rx.ledger_ranges().unwrap().len(), 1);
     }
 
     #[test]

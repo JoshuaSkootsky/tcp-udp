@@ -20,6 +20,9 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --all-targets
 
+      - name: Doctests (including compile-fail API guarantees)
+        run: cargo test --doc
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 

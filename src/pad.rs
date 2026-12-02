@@ -22,6 +22,14 @@
 //! * `burn_through` is the resume helper: it zeroizes a spent prefix
 //!   (including holes) without handing bytes out.
 //!
+//! Constructing a pad from raw bytes is not possible outside the crate —
+//! pads exist only as parsed, commitment-verified files:
+//!
+//! ```compile_fail
+//! // error[E0624]: `from_bytes` is private to the crate
+//! let pad = tcp_udp::Pad::from_bytes(vec![0u8; 16], [0u8; 16], tcp_udp::Direction::AtoB);
+//! ```
+//!
 //! `Debug` is hand-written and redacts the body: the whole premise is that
 //! pad bytes are never observed, so they must not appear in logs.
 

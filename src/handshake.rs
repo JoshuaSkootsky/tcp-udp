@@ -269,8 +269,14 @@ fn derive_session(
     transcript: &[u8],
     auth_secret: &[u8; 32],
 ) -> (SessionKeys, [u8; TAG_LEN]) {
-    let mut input = Vec::with_capacity(SHARED_SECRET_LEN + transcript.len());
+    // Canonical framing: both variable-position inputs are length-prefixed
+    // (big-endian, for consistency with the rest of the crate) so no
+    // concatenation ambiguity is possible even if a future field changes
+    // length. Pinned here before any KATs freeze the format.
+    let mut input = Vec::with_capacity(8 + SHARED_SECRET_LEN + 8 + transcript.len());
+    input.extend_from_slice(&(SHARED_SECRET_LEN as u64).to_be_bytes());
     input.extend_from_slice(shared.as_bytes());
+    input.extend_from_slice(&(transcript.len() as u64).to_be_bytes());
     input.extend_from_slice(transcript);
     let master = Zeroizing::new(kmac256(auth_secret, &input, 32, MASTER_CUSTOM));
 

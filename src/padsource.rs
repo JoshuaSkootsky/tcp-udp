@@ -106,6 +106,16 @@ impl PadSource {
         self.ledger.counter_value()
     }
 
+    /// Whether `[offset, offset+len)` was already durably retired.
+    ///
+    /// Cheap (in-memory range scan) and public so the receiver can reject a
+    /// known-spent range **before** spending AEAD work on it. Pad offsets are
+    /// public on the wire, so answering this early leaks nothing an
+    /// eavesdropper does not already know.
+    pub fn is_retired(&self, offset: usize, len: usize) -> bool {
+        self.ledger.is_claimed(offset, len)
+    }
+
     /// Durably retires the next `len` bytes and returns them.
     ///
     /// The ledger claim (including its counter advance) completes before the
@@ -234,6 +244,35 @@ mod tests {
             PadSource::new(pad, ledger),
             Err(PadSourceError::Mismatch)
         ));
+        clean(&path);
+    }
+
+    #[test]
+    fn crash_between_persist_and_use_burns_the_range() {
+        // Fault injection: the sender durably claimed [0,64) and the process
+        // died before the bytes were consumed or transmitted. On resume the
+        // claimed range must be burned, never re-served — burning costs
+        // availability, re-serving costs confidentiality.
+        let path = temp_path("crash_persist");
+        clean(&path);
+        {
+            let mut ledger =
+                Ledger::new_insecure_file_counter([8u8; 16], Direction::AtoB, path.clone())
+                    .unwrap();
+            ledger.claim(0, 64).unwrap();
+        }
+
+        let pad = Pad::from_bytes(vec![0x5A; 256], [8u8; 16], Direction::AtoB);
+        let ledger =
+            Ledger::new_insecure_file_counter([8u8; 16], Direction::AtoB, path.clone()).unwrap();
+        let mut s = PadSource::new(pad, ledger).unwrap();
+
+        // The claimed range is burned on resume, and fresh material starts
+        // after it.
+        assert_eq!(s.offset(), 64);
+        assert!(s.is_retired(0, 64));
+        let bytes = s.retire(64).unwrap();
+        assert_eq!(bytes, vec![0x5A; 64]);
         clean(&path);
     }
 

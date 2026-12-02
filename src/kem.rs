@@ -26,13 +26,15 @@
 //! 18033-2:2006/Amd 2:2026, is no longer under NIST consideration (NIST IR
 //! 8545 selected HQC instead, while noting McEliece's fit for
 //! provision-once/encapsulate-many shapes like this one), and 2026 preprints
-//! report conditional structural key-recovery estimates far below its
-//! targeted category — contested, not demonstrated. BSI advised against new
-//! deployments on 29 September 2026. None of that degrades this project's
-//! confidentiality (the KEM never touches pad bytes); it is why the backend
-//! sits behind this trait, why the handshake mixes in a provisioned auth
-//! secret, and why the README carries an explicit migration trigger. Read
-//! the README's "KEM status" section before relying on this backend.
+//! report conditional structural key-recovery estimates spanning roughly
+//! 2^99 to 2^742 across cost models — contested, not demonstrated, and wide
+//! enough that no single number should be quoted as the security level.
+//! BSI advised against new deployments on 29 September 2026. None of that
+//! degrades this project's confidentiality (the KEM never touches pad
+//! bytes); it is why the backend sits behind this trait, why the handshake
+//! mixes in a provisioned auth secret, and why the README carries an
+//! explicit migration trigger. Read the README's "KEM status" section
+//! before relying on this backend.
 //!
 //! This module is only the primitive. It deliberately does *not* define the
 //! handshake transcript: the caller combines the KEM secret with the
@@ -151,6 +153,16 @@ impl fmt::Display for KemError {
 impl std::error::Error for KemError {}
 
 /// A KEM public key. Public by definition, so it may be cloned and compared.
+///
+/// Raw-byte construction is deliberately not possible outside the crate: a
+/// `PublicKey` comes only from [`Kem::generate`] or from a
+/// signature-verified bundle, never from an arbitrary buffer — pad material
+/// included.
+///
+/// ```compile_fail
+/// // error[E0624]: `from_bytes` is private to the crate
+/// let pk = tcp_udp::PublicKey::from_bytes(vec![0u8; 32]);
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey(Vec<u8>);
 

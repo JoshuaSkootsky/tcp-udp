@@ -137,6 +137,15 @@ The manifest commitment would become decorative and the design would reduce to
 ordinary KEM-then-AEAD with extra steps. Treat the out-of-band pad delivery as
 a hard protocol requirement, not an implementation detail.
 
+A note on bundle replay, since it is the obvious question: the **epoch is
+inside the SLH-DSA-signed manifest tail**, so the rollback floor a caller
+enforces compares against a signed, unforgeable epoch — an attacker cannot
+mint an "older" bundle that still verifies. An old signed bundle replayed
+with its own old pads is internally consistent and therefore refused *only*
+by that floor, which is why callers must persist the highest epoch they have
+accepted. And because the pad-file commitment binds the same signed epoch, a
+pad pair cannot be lifted out of one bundle generation and used with another.
+
 ## Architecture
 
 ```text
@@ -217,8 +226,11 @@ that consumes pad without a durable claim:
 
 * **Send:** exhaustion check -> `PadSource::retire` -> ledger claim (counter +
   fsync) -> pad `take` -> XOR/AEAD -> return frame.
-* **Receive:** AEAD verify -> replay window -> `PadSource::retire_at` -> ledger
-  claim (counter + fsync) -> pad `take_at` -> XOR -> return plaintext.
+* **Receive:** spent-range check (cheap, in-memory; a retired range is a
+  replay no matter what the tag says, and rejecting it costs no AES-GCM
+  work) -> AEAD verify -> replay window (a fixed 64-entry bitmap, not a
+  growable structure) -> `PadSource::retire_at` -> ledger claim (counter +
+  fsync) -> pad `take_at` -> XOR -> return plaintext.
 
 The ordering is therefore **persist before release** on both sides:
 
@@ -311,8 +323,11 @@ These are the reasons the project is not deployable yet, in priority order:
   used, because a KEM break here costs forgery and liveness, not
   confidentiality — hybridisation would buy a property this architecture
   does not need. The provisioned auth secret already provides the "neither
-  input alone" property on the integrity path. Revisit only if the KEM's role
-  grows beyond session binding.
+  input alone" property on the integrity path. This is a *threat-model*
+  argument; a peer that requires BSI conformance has a *compliance*
+  requirement (BSI's McEliece recommendation has been hybrid-only since
+  2020), and that peer needs a different deployment, not a configuration
+  change. The two arguments are kept separate in the "KEM status" section.
 * **Bundle allocation is bounded by input, not by an absolute cap.** Handshake
   decoders check exact lengths and the 1200-byte datagram cap before
   allocating. The bundle verifier checks lengths and trailing bytes and only
@@ -325,35 +340,58 @@ These are the reasons the project is not deployable yet, in priority order:
 
 The order reflects failure cost and reversibility, not novelty:
 
-1. **Ledger hardening (in progress).** Already landed: the counter-gated ledger,
-   `PadSource` as the only pad-consumption path, exact counter-advance checks,
-   pad id/direction validation, propagated directory-fsync failures, and
-   rollback/interrupted-claim/deletion tests. Remaining: a real TPM/secure
-   element counter implementation, an end-of-stream/truncation marker, and a
-   single-writer lock or ownership check. Still the only catastrophic failure
-   mode.
-2. **KEM decision gate.** Advertised category correctness for the shipped
-   parameter set, documented implementation lineage (which crate, which
-   version, which compiler — `classic-mceliece-rust` 3.1.0 is pure Rust and
-   KAT-tested, not the stale PQClean/PQCrypto lineage), and timing tests on
-   the release binaries that actually ship — decapsulation is the
-   secret-dependent operation, and there is now a remote-timing attack class
-   against it. A dudect/TIMECOP-style harness is the goal.
-3. **CI with teeth.** Partially landed (stable tests, clippy, Miri, a
-   nightly fuzz job with a generated seed corpus). Remaining: ASan, KATs
-   against official ACVP vectors (SLH-DSA and the KEM), and constant-time /
-   zeroization review.
-4. **Hybrid: a recorded non-decision.** No X25519/ML-KEM hybrid is used,
-   because a KEM break here costs forgery and liveness, not confidentiality —
-   hybridisation would buy a property the architecture does not need. The
-   provisioned auth secret already provides the "neither input alone"
-   property on the integrity path.
+1. **Ledger hardening: the counter-floor design.** Landed so far: the
+   counter-gated ledger, `PadSource` as the only pad-consumption path, exact
+   counter-advance checks, pad id/direction validation, propagated
+   directory-fsync failures, rollback/interrupted-claim/deletion tests, and
+   the fault-injection test `crash_between_persist_and_use_burns_the_range`.
+   The design to implement against real hardware is fixed before any
+   secure element is chosen:
+
+   > **The counter is a floor; the ledger is detail. The ledger may be ahead
+   > of the counter, never behind it.**
+
+   A TPM NV counter cannot be written per pad claim (NV writes are slow and
+   endurance-limited), so it advances in **blocks of N**: reserve a block,
+   cache the current block in the mutable ledger file, advance the counter by
+   N on exhaustion. Everything at or below the counter floor is treated as
+   burned on open, regardless of what a restored ledger file claims. Worst
+   case after a disk-snapshot rollback you *waste* up to N pad ranges; you
+   never *reuse* one. With N = 1024 and a 100k-write NV endurance budget,
+   that is ~10^8 pad ranges per counter lifetime — more than 1024-byte
+   messages will ever need. Acceptance test, written before the hardware
+   exists: restore a snapshot of the ledger while the counter stays live, and
+   assert the pad is burned rather than re-served. Still the only
+   catastrophic failure mode.
+2. **Doc surgery.** Done: the security-category claim is removed from the
+   argument position (provenance only), the 2^99–2^742 estimate spread
+   replaces it, algorithmic and implementation risk are separated, and the
+   hybrid non-decision is restated against BSI's hybrid-only posture.
+3. **Canonicalization.** Done, and deliberately done before any KAT pinning:
+   the KMAC master input is length-prefixed per field, and the epoch sits
+   inside the SLH-DSA-signed manifest tail, so the rollback floor compares
+   against a signed epoch and pads cannot cross bundle generations.
+4. **KEM decision gate.** Documented implementation lineage (which crate,
+   which version, which compiler — `classic-mceliece-rust` 3.1.0 is pure
+   Rust and KAT-tested, not the stale PQClean/PQCrypto lineage the
+   submitters themselves call stale), and timing tests on the release
+   binaries that actually ship — decapsulation is the secret-dependent
+   operation, and there is now a remote-timing attack class against it. A
+   dudect/TIMECOP-style harness is the goal.
 5. **HQC: the written deprecation contingency.** Promoted from "eventual
    second backend" because there is now a national advisory with a date on
-   it. The trigger below, not KEM diversity, is the justification. Its
+   it. The migration trigger, not KEM diversity, is the justification. Its
    ~4.5 KB ciphertext will need datagram reassembly; the `Kem` trait and
    transcript are already the seam.
-6. **Revocation.** A root anchor certifying short-lived bundle-signing keys,
+6. **KATs, split by what actually exists.** CAVP validates Approved
+   algorithms only: SLH-DSA (FIPS 205) has official ACVP vectors — use them.
+   Classic McEliece is not an Approved algorithm, so no ACVP coverage exists
+   or will; the equivalents are the submission's round-4 KAT files and
+   cross-implementation agreement — output comparison against `libmceliece`
+   on encaps/decaps for each supported set, which catches
+   PQClean-lineage divergence directly and is a stronger signal than a
+   static KAT. ASan and constant-time/zeroization review ride along here.
+7. **Revocation.** A root anchor certifying short-lived bundle-signing keys,
    so a compromised anchor does not mean re-provisioning every device by
    hand. The epoch floor handles rollback only.
 
@@ -373,23 +411,41 @@ specified in **ISO/IEC 18033-2:2006/Amd 2:2026** (published 5 June 2026,
 Clause 13; the amendment excludes `mceliece348864`), and NIST has said it may
 consider a standard based on the ISO specification.
 
-This project does **not** describe that as a conservative choice. A 2026
-line of structural work on binary Goppa codes — building on the
-Ghoshal–Ishai–Jain–Sun Holdout/Hermite distinguisher — has produced
-conditional key-recovery cost estimates far below the targeted categories:
-per-run figures of roughly 2^89–2^98 bit operations (2^107–2^117
-memory-charged), and 2^99–2^102 for the BSI-recommended sets, against a
-targeted Category 5 reference of 2^272. These are **conditional,
-model-dependent estimates, not demonstrated key recoveries** — the underlying
-heuristics have been tested only on instances tens of thousands to hundreds
-of thousands of times smaller than the target, and the spread between cost
-models is itself about thirty bits — but on **29 September 2026 BSI advised
-that Classic McEliece should no longer be used in new developments**, while
-recording that the published results do not yet enable a practical attack on
-its recommended parameter sets. `mceliece6960119` targets **NIST Category 5**
-per the round-4 submission's own table (the submission's Category 3 claim for
-`mceliece460896` is the one NIST disputes; this project does not use that
-set).
+This project does **not** describe that as a conservative choice, and it
+does **not** advertise a security category. Categories are claims about a
+reference computation, and the honest summary of the 2026 structural work on
+binary Goppa codes — building on the Ghoshal–Ishai–Jain–Sun Holdout/Hermite
+distinguisher — is not a number but a spread:
+
+> Published estimates for structural key recovery against the parameter sets
+> BSI recommends span roughly 2^99 to 2^742 gate operations. No key has been
+> recovered for any real parameter set; the cost models are contested, with
+> memory and communication charges dominating the disagreement; the Classic
+> McEliece team disputes the counts. The breadth of the spread is itself the
+> finding.
+
+For provenance only: this project runs `mceliece6960119f`, which the round-4
+submission's table maps to NIST Category 5, and does not use
+`mceliece460896` — the set whose Category 3 claim NIST assessed as Category
+2. The spread above, not the category, is what a reviewer should weigh,
+and **on 29 September 2026 BSI advised that Classic McEliece should no
+longer be used in new developments**, while recording that the published
+results do not yet enable a practical attack on its recommended parameter
+sets.
+
+Two different risks point at this component, and they must not be
+conflated:
+
+* **Algorithmic risk (the advisory).** Key-recovery confidence, per the
+  estimates above. Mitigation: the backend sits behind the `Kem` trait, the
+  migration trigger below is written in advance, and nothing confidential
+  depends on the KEM at all.
+* **Implementation risk.** Secret-dependent timing in decapsulation — an
+  implementation property of `classic-mceliece-rust`, unrelated to the
+  advisory. Mitigation: dudect/TIMECOP-style testing of the shipped release
+  binaries (roadmap item 4), a pure-Rust implementation with documented
+  lineage, and constant-time comparison via `subtle` where secrets are
+  compared.
 
 **Consequently this project treats the KEM as a liveness and session-binding
 mechanism, not a confidentiality mechanism.** Because pad material never
@@ -400,11 +456,25 @@ provisioned auth secret with the KEM secret so a KEM break alone is not even
 forgery.
 
 **Migration trigger.** We will move the default backend to HQC when (a) NIST
-publishes an HQC standard (FIPS 207), or (b) any peer begins requiring a
-BSI-conformant configuration, or (c) a demonstrated key recovery for our
-parameter set is published. Until then, Classic McEliece remains the default
-because it is the best fit for provision-once, encapsulate-many — and it is
-behind a trait precisely so that this paragraph stays cheap to keep.
+publishes an HQC standard (FIPS 207), or (b) a demonstrated key recovery for
+our parameter set is published. Until then, Classic McEliece remains the
+default because it is the best fit for provision-once, encapsulate-many — and
+it is behind a trait precisely so that this paragraph stays cheap to keep.
+
+Trigger (b) from the previous revision — "any peer requires BSI conformance" —
+is withdrawn as a *backend* trigger, because it does not name one. BSI has
+never recommended standalone Classic McEliece: since 2020, TR-02102-1's
+recommendation has been **limited to hybrid use**, and the 2026 advisory
+stops new deployments outright while pointing at FrodoKEM, ML-KEM, and HQC.
+A BSI-conformant peer therefore needs a hybrid today (classical + PQ) and an
+HQC-or-lattice KEM after the advisory — which is not a configuration change
+to this system but a different deployment shape. The honest statement, kept
+with the hybrid non-decision: **no hybrid exists here because a KEM break
+costs forgery and liveness, not confidentiality — hybridisation would buy a
+property this threat model does not need. A peer requiring BSI conformance is
+not served by switching backends; it needs a deployment this project does
+not currently provide, and that is a compliance argument, not a security
+one.** The two are recorded separately so neither annexes the other.
 
 Other primitives:
 
@@ -529,10 +599,11 @@ nightly fuzz run, are roadmap item 2.
   (`mceliece6960119f`). Code-based: security rests on decoding random binary
   Goppa codes, an assumption with four decades of study and no lattice
   structure. Its ~1 MiB public key lives in the out-of-band bundle; its
-  194-byte ciphertext fits one datagram. ISO-standardized in June 2026 and
-  targeted at NIST Category 5, but under an active BSI advisory against new
-  deployments (see the "KEM status" section) — which is why, here, it is a
-  liveness and session-binding mechanism and never a confidentiality one.
+  194-byte ciphertext fits one datagram. ISO-standardized in June 2026, but
+  under an active BSI advisory against new deployments, with published
+  key-recovery estimates spanning 2^99–2^742 across cost models (see the
+  "KEM status" section) — which is why, here, it is a liveness and
+  session-binding mechanism and never a confidentiality one.
 * **ISD — Information-Set Decoding.** The generic attack on
   syndrome-decoding: guess an error-free information set, solve, repeat.
   Classic McEliece historically set its parameters against ISD; the 2026
@@ -569,8 +640,9 @@ nightly fuzz run, are roadmap item 2.
   Category 1/3/5 means "as hard as brute-forcing an AES-128/192/256 key."
   Advertising a category is a claim about the *reference computation*, and
   NIST has overruled submitters on it before (`mceliece460896` was claimed
-  Category 3, assessed 2) — so this project states categories as the
-  submission's own table gives them and avoids the disputed set.
+  Category 3, assessed 2) — so this project cites the category of the set it
+  runs **for provenance only**, never as a security argument; the honest
+  summary of current estimates is the spread, not the category.
 * **PQC — Post-Quantum Cryptography.** Crypto designed to resist quantum
   computers. Shor's algorithm breaks RSA and elliptic curves; Grover's merely
   halves symmetric strength, which is why AES-256 needs no replacement, only

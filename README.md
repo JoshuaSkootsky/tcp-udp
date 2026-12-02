@@ -212,6 +212,46 @@ The important asymmetry: a KEM break costs integrity and availability, not OTP
 confidentiality, **provided the pads remain independent of the KEM**. Recovery
 from any integrity failure is a fresh signed bundle and a fresh pad pair.
 
+### Malleability: what the pad does not do
+
+A one-time pad gives confidentiality and *nothing else*. Raw OTP ciphertext is
+perfectly malleable: flip a ciphertext bit and the plaintext flips,
+undetectably, and an attacker who knows the message format can steer it. That
+is why the frame layer is **pad-then-AEAD** (placement 2), not pad alone:
+
+* AES-256-GCM is the encrypt-then-MAC: the tag authenticates the ciphertext
+  **and** the associated data — `session_id ‖ direction ‖ pad_id ‖ offset ‖
+  seq ‖ lengths` — so a flipped bit, a steered header, or a moved frame fails
+  the tag before any pad is touched.
+* The AEAD key derives from the handshake master (provisioned auth secret +
+  KEM secret + transcript) and is **independent of the pad stream**. The
+  confidentiality layer and the integrity layer share no key material.
+* The sequence number is bound into the tag, so tampering with it is a tag
+  failure, not an application bug; *duplicating* a valid frame passes the tag
+  by design and is rejected by the acceptance policy below.
+
+The malleability tests are on the books: `forged_frame_burns_zero_pad`,
+`tampered_header_fails_auth`, `tampered_offset_fails_auth`,
+`flipped_ciphertext_byte_fails_authentication`.
+
+### Reference acceptance policy
+
+Ordering policy belongs to the application — here is the blessed reference
+policy so nobody has to invent one:
+
+1. **Send:** strictly increasing `seq`. `Session::seal` enforces it and
+   returns `OtpError::Replay` on reuse.
+2. **Receive:** accept any frame whose `seq` is within 64 of the highest seen;
+   the sliding window handles reordering. A duplicate inside the window, or a
+   frame more than 64 behind, returns `OtpError::Replay` from
+   `Session::open`.
+3. **Duplicates** are rejected twice more: the spent-range fast path (a
+   retired offset is a replay regardless of the tag) and the ledger overlap
+   check.
+4. **Total ordering** is the application's job, if it wants it: the window
+   deliberately does not provide it, because strict sequencing on datagrams
+   converts one loss into a head-of-line block.
+
 ### The pad ledger is the catastrophic failure mode
 
 OTP fails information-theoretically, not gracefully. Reusing a pad range gives
@@ -256,6 +296,40 @@ The ordering is therefore **persist before release** on both sides:
 * A restarted session advances the pad cursor to the ledger's high-water mark
   and still consults the recorded ranges, so the demo can resume without
   replaying spent material.
+
+#### Crash discipline, as a procedure
+
+The dangerous window in a naive pad tool is **consume-then-record**: burn pad,
+then write the ledger, then crash in between — the ledger is behind the pad
+and you reuse. This design has no such window because the order is
+**claim-ahead**: the durable claim (counter advance + fsync) happens *before*
+any pad byte is read, and claims are never un-made. A crash therefore leaves
+the system in the safe state, and recovery is mechanical:
+
+1. **Claim** `[offset, offset+len)` — counter advance, ledger write, fsync,
+   fsync of the parent directory. Nothing is consumed yet.
+2. **Consume** — pad bytes are read and zeroized in place.
+3. **Crash at any point:** if it happened before step 1, nothing was spent
+   and nothing was recorded. If it happened after step 1, the range is
+   *retired but unconsumed* — burned, never reused.
+4. **Recovery scan on the next open** — `PadSource::new` burns the pad through
+   the ledger's high-water mark, so every dangling claim from step 1 is
+   treated as spent. The operator loses pad bytes and keeps the guarantee;
+   the alternative order would have kept the bytes and lost the guarantee.
+
+The fault-injection tests are on the books:
+`crash_between_persist_and_use_burns_the_range` (persist happened, use did
+not, the range is burned on resume) and
+`interrupted_claim_with_counter_ahead_is_refused` (the counter advanced but
+the ledger write did not land: fail closed, re-provision).
+
+There is deliberately no **confirm** step after consume. A two-phase
+claim/confirm protocol would let the tool *un-burn* over-claimed ranges and
+recover the availability cost — and would introduce exactly the
+"un-retire" operation the pad model forbids, because a confirm that arrives
+for a range the ledger no longer remembers is indistinguishable from a
+rollback. Burning a few pad bytes on a crash is the cheap side of that
+trade.
 
 `Ledger::claim` refines this further:
 
@@ -334,6 +408,14 @@ These are the reasons the project is not deployable yet, in priority order:
 * Bundle expiry is enforced when the bundle is loaded. A long-running responder
   that loads once does not re-check expiry per handshake; it must re-verify or
   enforce its own deadline.
+* **Length and metadata: content is hidden, shape is not fully.** Plaintext is
+  padded to its bucket (64/256/1024), so an observer learns the bucket, not
+  the exact length. What remains observable by design: message *timing* (when
+  you send is metadata no cipher strips), coarse size, and the direction of
+  travel. Extending the counts-not-rates rule one step: nothing user-facing
+  is derived from timing or rates, and callers who need traffic-shape
+  protection must add it above this layer — a fixed cadence sender, for
+  instance — because no amount of pad makes sends indistinguishable.
 
 #### The pad model, in six sentences
 
@@ -644,6 +726,16 @@ production counter. The demo also keeps both roles on one machine and uses
 separate per-role ledger and counter files; in a real deployment the anchor
 key, KEM secret key, pads, and ledgers live on separate hosts with appropriate
 file permissions. The source-address check in the demo is not authentication.
+
+**The identity step is a verb, not an accessor.** Both binaries print an
+identity block at startup — anchor fingerprint, KEM key fingerprint, both pad
+ids and commitments, epoch — and `provision` prints the same block once. In a
+real deployment the two operators compare these values out of band
+(phone, in person) and **refuse to send on any mismatch**. The SLH-DSA
+signature makes the software refuse a tampered bundle, but a signature cannot
+tell you that you were handed the attacker's *legitimate* bundle in the first
+place; only comparison with the peer can. Pad exchange is where real OTP
+deployments get owned, and this print-compare-refuse flow is the mitigation.
 
 `provision` writes:
 

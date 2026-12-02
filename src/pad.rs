@@ -1,19 +1,25 @@
 //! One-time pad material: single-use bytes, zeroized on consumption.
 //!
-//! A [`Pad`] hands out bytes via [`Pad::take`] and irreversibly burns them.
-//! There is no peek, and sequential consumption cannot rewind. [`Drop`]
-//! zeroizes whatever material remains.
+//! A [`Pad`] hands out bytes and irreversibly burns them. There is no peek,
+//! and sequential consumption cannot rewind. [`Drop`] zeroizes whatever
+//! material remains.
 //!
-//! Two consumption modes:
+//! Consumption is deliberately crate-private. External callers go through
+//! [`crate::padsource::PadSource`], which owns the pad and its ledger and
+//! durably claims a range before handing out bytes. This removes the footgun
+//! where a caller consumes pad material and then forgets to persist the
+//! ledger.
 //!
-//! * [`Pad::take`] is sequential (sender side) and self-guarding: the
-//!   cursor only moves forward.
-//! * [`Pad::take_at`] serves an explicit offset (receiver side, where UDP
+//! Two consumption modes inside the crate:
+//!
+//! * `take` is sequential (sender side) and self-guarding: the cursor only
+//!   moves forward.
+//! * `take_at` serves an explicit offset (receiver side, where UDP
 //!   reordering and loss mean frames arrive out of order). Random access
-//!   cannot be self-guarding, so the **ledger is the authority** for
-//!   random-access consumption: [`crate::otp::Session`] durably claims a
-//!   range before calling `take_at`, and a repeated claim is refused.
-//! * [`Pad::burn_through`] is the resume helper: it zeroizes a spent prefix
+//!   cannot be self-guarding, so the ledger is the authority for
+//!   random-access consumption: `PadSource` durably claims a range before
+//!   calling `take_at`, and a repeated claim is refused.
+//! * `burn_through` is the resume helper: it zeroizes a spent prefix
 //!   (including holes) without handing bytes out.
 //!
 //! `Debug` is hand-written and redacts the body: the whole premise is that
@@ -92,7 +98,10 @@ impl Pad {
 
     /// Hands out `n` bytes and irreversibly burns them. No peeking, no
     /// rewinding: the consumed slice is zeroized before this returns.
-    pub fn take(&mut self, n: usize) -> Result<Vec<u8>, PadError> {
+    ///
+    /// Crate-private so every external consumption goes through
+    /// [`crate::padsource::PadSource`] and its durable claim.
+    pub(crate) fn take(&mut self, n: usize) -> Result<Vec<u8>, PadError> {
         let end = self.cursor.checked_add(n).ok_or(PadError::Exhausted {
             needed: n,
             left: 0,
@@ -115,7 +124,10 @@ impl Pad {
     /// order. This method cannot detect a repeated offset — the caller
     /// must gate it with the spent-range ledger (see the module docs).
     /// The cursor advances only when the served range extends past it.
-    pub fn take_at(&mut self, offset: usize, n: usize) -> Result<Vec<u8>, PadError> {
+    ///
+    /// Crate-private so every external consumption goes through
+    /// [`crate::padsource::PadSource`] and its durable claim.
+    pub(crate) fn take_at(&mut self, offset: usize, n: usize) -> Result<Vec<u8>, PadError> {
         let end = offset.checked_add(n).ok_or(PadError::Exhausted {
             needed: n,
             left: 0,
@@ -138,8 +150,10 @@ impl Pad {
     ///
     /// Used when resuming from a ledger: the ledger says those bytes are
     /// spent (or abandoned), so they must not remain in memory. Unlike
-    /// [`Pad::take_at`], this deliberately burns any holes below `offset`.
-    pub fn burn_through(&mut self, offset: usize) -> Result<(), PadError> {
+    /// `take_at`, this deliberately burns any holes below `offset`.
+    ///
+    /// Crate-private; [`crate::padsource::PadSource::new`] calls it.
+    pub(crate) fn burn_through(&mut self, offset: usize) -> Result<(), PadError> {
         if offset > self.bytes.len() {
             return Err(PadError::Exhausted {
                 needed: offset,

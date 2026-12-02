@@ -14,11 +14,14 @@ MAX_DATAGRAM_SIZE = 1200
 ## Status
 
 This is a research/demo baseline, not a deployable OTP system yet. The
-cryptographic composition is implemented and tested; the **pad ledger is not
-yet safe against an attacker with write access to its storage**, and that is
+cryptographic composition is implemented and tested. The ledger now requires a
+monotonic counter and is the only path to pad bytes, so a caller can no longer
+consume pad without a durable retire. What is still missing is a real
+TPM/secure-element counter implementation: the repository ships only the
+explicitly insecure file-backed fallback used by the demo and tests. A file
+counter survives crashes but not an attacker with write access, and that is
 the one failure mode that turns an information-theoretic guarantee into total
-confidentiality loss. The roadmap below puts ledger hardening first and the
-next KEM backend last.
+confidentiality loss.
 
 ## What this is
 
@@ -120,16 +123,16 @@ property.
 
 #### What the current code guarantees
 
-`Session` owns both the `Pad` and its `Ledger`. There is no session API that
-consumes pad without a durable claim:
+`Session` owns a `PadSource`, which owns the `Pad` and its `Ledger`.
+`Pad::take` and `Pad::take_at` are crate-private, so there is no public API
+that consumes pad without a durable claim:
 
-* **Send:** exhaustion check -> `ledger.claim` -> pad `take` -> XOR/AEAD ->
-  return frame.
-* **Receive:** AEAD verify -> replay window -> `ledger.claim` -> pad `take_at`
-  -> XOR -> return plaintext.
+* **Send:** exhaustion check -> `PadSource::retire` -> ledger claim (counter +
+  fsync) -> pad `take` -> XOR/AEAD -> return frame.
+* **Receive:** AEAD verify -> replay window -> `PadSource::retire_at` -> ledger
+  claim (counter + fsync) -> pad `take_at` -> XOR -> return plaintext.
 
-`Ledger::claim` persists the whole range set before it returns. The ordering is
-therefore **persist before release** on both sides:
+The ordering is therefore **persist before release** on both sides:
 
 * A crash after the claim but before the frame is returned or the plaintext is
   released **burns pad** and fails closed. It never reuses material.
@@ -139,34 +142,48 @@ therefore **persist before release** on both sides:
   and still consults the recorded ranges, so the demo can resume without
   replaying spent material.
 
-Persistence writes a temp file, fsyncs it, renames it over the ledger, and
-fsyncs the parent directory. The ledger file is checksummed.
+`Ledger::claim` refines this further:
+
+1. It rejects overlap before touching the counter.
+2. It increments the dedicated `MonotonicCounter`, verifies that the value
+   advanced by exactly one, and only then records the range.
+3. It persists the range set with the counter value, using a temp file, fsync,
+   rename, and parent-directory fsync. Directory-sync failure is propagated;
+   the claim is not reported as successful.
+
+`Ledger::new` requires the stored counter to equal the counter's current value
+and the stored pad id/direction to match the requested ledger. A restored older
+ledger, a deleted ledger with an advanced counter, a swapped ledger, and a
+crash between counter increment and ledger persist all fail closed. The ledger
+format is v2; older v1 files are refused and the pad must be re-provisioned.
 
 #### What it does not yet guarantee
 
 These are the reasons the project is not deployable yet, in priority order:
 
-1. **Rollback under an attacker with write access.** A file plus fsync survives
-   crashes, not an attacker who restores an older valid ledger, a VM snapshot,
-   or a filesystem backup. The forgotten ranges can then be replayed. The
-   `MonotonicCounter` trait is the intended seam, but `Ledger` does not yet
-   require or consult a hardware counter. **A TPM/secure-element/one-way
-   counter is required for production.** This is the top hardening item.
-2. **Directory fsync is best-effort.** The current atomic write ignores a
-   failure to open or fsync the parent directory. The file data and rename are
-   issued, but a power loss could revert the rename. Propagating that error and
-   treating it as a failed claim is part of the hardening pass.
-3. **Tail truncation is undetectable.** Dropping the final frames leaves no
+1. **No hardware counter implementation, and the file is not authenticated.**
+   The API now requires a `MonotonicCounter` and the ledger consults it on
+   every claim and open, but this repository ships only `FileCounter`. A file
+   can be rolled back with the ledger, a VM snapshot, or a filesystem backup,
+   and the forgotten ranges can then be replayed. Worse, because the ledger
+   file uses an unkeyed checksum, a writer who can recompute it can forge a
+   ledger carrying the current counter value with ranges omitted. The counter
+   detects rollback, not arbitrary tampering. **A TPM/secure-element counter
+   plus sealed or authenticated ledger storage is the remaining production
+   blocker.** The demo and tests use the explicitly named
+   `Ledger::new_insecure_file_counter`.
+2. **Tail truncation is undetectable.** Dropping the final frames leaves no
    hole and no overlap, so "nothing more was sent" and "the last frames were
    deleted" look identical. An end-of-stream marker or a frame count bound into
    the authenticated header is needed; neither is implemented.
-4. **No multi-writer locking.** Each `Ledger` rewrites the whole file and there
+3. **No multi-writer locking.** Each `Ledger` rewrites the whole file and there
    is no lock. Exactly one process may own a ledger path. The demo uses
    separate per-role files; a real deployment must enforce this.
-5. **Raw `Pad`/`Ledger` are still public building blocks.** `Session` is the
-   safe composition, but a caller can drop to `Ledger::claim` and `Pad::take`
-   and reintroduce the footgun. A `PadSource` that owns its durable counter and
-   refuses to yield bytes it cannot prove are retired is the intended API.
+4. **A crash during a claim requires re-provisioning.** If the counter advances
+   but the ledger write does not land, the next open sees a mismatch and
+   refuses to continue. That is deliberate: availability is sacrificed to
+   avoid reuse. Operators need a recovery procedure that retires the pad pair
+   and issues a new signed bundle.
 
 #### Exhaustion and expiry
 
@@ -220,11 +237,12 @@ These are the reasons the project is not deployable yet, in priority order:
 
 The revised order reflects failure cost, not novelty:
 
-1. **Ledger hardening.** Wire a hardware monotonic counter (TPM/secure element)
-   behind `MonotonicCounter`; make the safe path the only path (`PadSource`
-   owning its durable counter); propagate directory-fsync failures; add
-   crash-point tests, rollback tests, and a truncation/end-of-stream design.
-   This closes the only catastrophic failure mode.
+1. **Ledger hardening (in progress).** Already landed: the counter-gated ledger,
+   `PadSource` as the only pad-consumption path, exact counter-advance checks,
+   pad id/direction validation, propagated directory-fsync failures, and
+   rollback/interrupted-claim/deletion tests. Remaining: a real TPM/secure
+   element counter implementation, an end-of-stream/truncation marker, and a
+   single-writer lock or ownership check.
 2. **CI with teeth.** ASan/Miri, KATs against official ACVP vectors (SLH-DSA and
    the KEM), a fuzz corpus seeded from provisioned demo bundles, and a nightly
    fuzz job with a time budget. Constant-time and zeroization review belongs
@@ -272,10 +290,12 @@ cargo run --bin client -- demo
 
 The client prints replies from the server. Each run resumes from the persisted
 ledger high-water mark, so restarting does not reuse pad material **provided the
-ledger file was not rolled back**. The demo keeps both roles on one machine and
-uses separate per-role ledger files; in a real deployment the anchor key, KEM
-secret key, pads, and ledgers live on separate hosts with appropriate file
-permissions. The source-address check in the demo is not authentication.
+ledger and counter files were not rolled back together**. The demo uses
+`Ledger::new_insecure_file_counter`; it is exercising the composition, not the
+production counter. The demo also keeps both roles on one machine and uses
+separate per-role ledger and counter files; in a real deployment the anchor
+key, KEM secret key, pads, and ledgers live on separate hosts with appropriate
+file permissions. The source-address check in the demo is not authentication.
 
 `provision` writes:
 
@@ -287,6 +307,8 @@ permissions. The source-address check in the demo is not authentication.
 | `pad_ab.otp` / `pad_ba.otp` | Committed pad files, one per direction |
 | `bundle.otp` | Signed manifest |
 | `epoch` | Rollback floor, advanced on every accepted bundle |
+| `server_*.ledger` / `client_*.ledger` | Burned ranges, one file per role/direction |
+| `*.ledger.counter` | Demo-only file counter paired with each ledger |
 
 ## Bundle file format
 
@@ -336,8 +358,10 @@ cargo fuzz run decode   # requires nightly and cargo-fuzz
 ```
 
 Current coverage includes a NIST KMAC256 sample vector, a Classic McEliece KAT,
-and self-consistency tests for SLH-DSA. Official ACVP vectors for SLH-DSA and
-the KEM, plus a seeded corpus and nightly fuzz run, are roadmap item 2.
+self-consistency tests for SLH-DSA, and ledger tests for rollback, deletion,
+interrupted claims, counter failure, pad/direction swaps, and empty/overflowing
+ranges. Official ACVP vectors for SLH-DSA and the KEM, plus a seeded corpus and
+nightly fuzz run, are roadmap item 2.
 
 ## License
 

@@ -788,7 +788,7 @@ mod tests {
         // A -> B: initiator seals with the a_to_b key and the A pad.
         let mut tx = Session::otp(
             Pad::from_bytes(vec![0x11; 4096], [0xA1; 16], Direction::AtoB),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [0xA1; 16],
                 Direction::AtoB,
                 std::env::temp_dir().join(format!("hs_tx_{}", std::process::id())),
@@ -799,7 +799,7 @@ mod tests {
         .unwrap();
         let mut rx = Session::otp(
             Pad::from_bytes(vec![0x11; 4096], [0xA1; 16], Direction::AtoB),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [0xA1; 16],
                 Direction::AtoB,
                 std::env::temp_dir().join(format!("hs_rx_{}", std::process::id())),
@@ -814,7 +814,7 @@ mod tests {
         // B -> A: the opposite direction uses the other key and the B pad.
         let mut tx = Session::otp(
             Pad::from_bytes(vec![0x22; 4096], [0xB2; 16], Direction::BtoA),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [0xB2; 16],
                 Direction::BtoA,
                 std::env::temp_dir().join(format!("hs_tx2_{}", std::process::id())),
@@ -825,7 +825,7 @@ mod tests {
         .unwrap();
         let mut rx = Session::otp(
             Pad::from_bytes(vec![0x22; 4096], [0xB2; 16], Direction::BtoA),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [0xB2; 16],
                 Direction::BtoA,
                 std::env::temp_dir().join(format!("hs_rx2_{}", std::process::id())),

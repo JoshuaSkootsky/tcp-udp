@@ -72,6 +72,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::ledger::{Ledger, LedgerError, Range};
 use crate::pad::{Pad, PadError, PadId};
+use crate::padsource::{PadSource, PadSourceError};
 
 const VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -177,6 +178,16 @@ impl std::fmt::Display for OtpError {
 }
 
 impl std::error::Error for OtpError {}
+
+impl From<PadSourceError> for OtpError {
+    fn from(e: PadSourceError) -> Self {
+        match e {
+            PadSourceError::Mismatch => Self::Mismatch,
+            PadSourceError::Ledger(e) => Self::Ledger(e),
+            PadSourceError::Pad(e) => Self::Pad(e),
+        }
+    }
+}
 
 fn build_aad(
     profile: Profile,
@@ -303,8 +314,7 @@ pub struct Session {
     cipher: Aes256Gcm,
     profile: Profile,
     pad_id: PadId,
-    pad: Option<Pad>,
-    ledger: Option<Ledger>,
+    pad_source: Option<PadSource>,
     nonce_key: [u8; 32],
     replay: ReplayWindow,
     last_seal_seq: Option<u64>,
@@ -326,8 +336,7 @@ impl Session {
             cipher,
             profile: Profile::AeadOnly,
             pad_id: [0u8; 16],
-            pad: None,
-            ledger: None,
+            pad_source: None,
             nonce_key: *nonce_key,
             replay: ReplayWindow::new(),
             last_seal_seq: None,
@@ -340,20 +349,13 @@ impl Session {
     ///
     /// The pad is advanced to the ledger's high-water mark, so a session can
     /// restart against an existing ledger without replaying spent material.
-    pub fn otp(mut pad: Pad, ledger: Ledger, key: &[u8; 32]) -> Result<Self, OtpError> {
-        if ledger.pad_id() != pad.id() || ledger.direction() != pad.direction() {
-            return Err(OtpError::Mismatch);
-        }
-        // Resume: burn everything the ledger says is already spent. This
-        // includes holes left by lost frames, which are abandoned rather
-        // than kept for a late arrival after a restart.
-        let high = ledger.high_water();
-        if high > 0 {
-            pad.burn_through(high).map_err(OtpError::Pad)?;
-        }
+    pub fn otp(pad: Pad, ledger: Ledger, key: &[u8; 32]) -> Result<Self, OtpError> {
+        // `PadSource::new` validates the pair and resumes past any ranges the
+        // ledger already records, so the session cannot replay spent pad.
+        let source = PadSource::new(pad, ledger)?;
         let mut salt = [0u8; 17];
-        salt[..16].copy_from_slice(&pad.id());
-        salt[16] = pad.direction().as_u8();
+        salt[..16].copy_from_slice(&source.id());
+        salt[16] = source.direction().as_u8();
         let (aead_key, nonce_key) = derive_session_keys(
             key,
             &salt,
@@ -364,9 +366,8 @@ impl Session {
         Ok(Self {
             cipher,
             profile: Profile::OtpRequired,
-            pad_id: pad.id(),
-            pad: Some(pad),
-            ledger: Some(ledger),
+            pad_id: source.id(),
+            pad_source: Some(source),
             nonce_key: *nonce_key,
             replay: ReplayWindow::new(),
             last_seal_seq: None,
@@ -380,28 +381,30 @@ impl Session {
 
     /// Current pad cursor, if this is an OTP session.
     pub fn pad_offset(&self) -> Option<usize> {
-        self.pad.as_ref().map(|p| p.offset())
+        self.pad_source.as_ref().map(|s| s.offset())
     }
 
     pub fn pad_remaining(&self) -> Option<usize> {
-        self.pad.as_ref().map(|p| p.remaining())
+        self.pad_source.as_ref().map(|s| s.remaining())
     }
 
     /// Whether the pad cannot cover even one maximum-size frame.
     pub fn is_exhausted(&self) -> bool {
-        self.pad
+        self.pad_source
             .as_ref()
-            .map(|p| p.remaining() < OTP_MAX_PLAINTEXT)
+            .map(|s| s.remaining() < OTP_MAX_PLAINTEXT)
             .unwrap_or(false)
     }
 
     /// Guaranteed number of maximum-size frames the pad can still send.
     pub fn remaining_frames(&self) -> Option<usize> {
-        self.pad.as_ref().map(|p| p.remaining() / OTP_MAX_PLAINTEXT)
+        self.pad_source
+            .as_ref()
+            .map(|s| s.remaining() / OTP_MAX_PLAINTEXT)
     }
 
     pub fn ledger_ranges(&self) -> Option<&[Range]> {
-        self.ledger.as_ref().map(|l| l.ranges())
+        self.pad_source.as_ref().map(|s| s.ledger_ranges())
     }
 
     pub fn is_failed(&self) -> bool {
@@ -458,7 +461,7 @@ impl Session {
                 // 1. Exhaustion is a protocol event, checked before anything
                 //    is spent or persisted.
                 let remaining = self
-                    .pad
+                    .pad_source
                     .as_ref()
                     .ok_or(OtpError::Malformed("OTP session missing pad"))?
                     .remaining();
@@ -469,31 +472,22 @@ impl Session {
                     });
                 }
                 let offset = self
-                    .pad
+                    .pad_source
                     .as_ref()
                     .expect("checked above")
                     .offset();
 
-                // 2. Durable claim before consumption.
-                self.ledger
-                    .as_mut()
-                    .ok_or(OtpError::Malformed("OTP session missing ledger"))?
-                    .claim(offset, padded_len)
-                    .map_err(|e| {
-                        self.failed = true;
-                        OtpError::Ledger(e)
-                    })?;
-
-                // 3. Consume the pad. A failure here fails closed: the range
-                //    is already burned and will never be reused.
+                // 2. `retire` durably claims the range (counter + ledger
+                //    fsync) before handing out the bytes. A failure here
+                //    fails closed: nothing is consumed and the session stops.
                 let pad_bytes = self
-                    .pad
+                    .pad_source
                     .as_mut()
                     .ok_or(OtpError::Malformed("OTP session missing pad"))?
-                    .take(padded_len)
+                    .retire(padded_len)
                     .map_err(|e| {
                         self.failed = true;
-                        OtpError::Pad(e)
+                        OtpError::from(e)
                     })?;
 
                 let mut masked = vec![0u8; padded_len];
@@ -608,34 +602,24 @@ impl Session {
                 let offset_usize = usize::try_from(offset)
                     .map_err(|_| OtpError::Malformed("pad offset overflow"))?;
 
-                // 3. Claim the spent range before consuming it. The ledger is
-                //    the authoritative pad-side replay check.
-                {
-                    let ledger = self
-                        .ledger
-                        .as_mut()
-                        .ok_or(OtpError::Malformed("OTP session missing ledger"))?;
-                    if let Err(e) = ledger.claim(offset_usize, padded_len) {
-                        return match e {
-                            LedgerError::Overlap { .. } => Err(OtpError::Replay),
-                            other => {
-                                self.failed = true;
-                                Err(OtpError::Ledger(other))
-                            }
-                        };
-                    }
-                }
-
-                // 4. Burn the pad range (take_at can serve reordered ranges).
-                let pad_bytes = self
-                    .pad
+                // 3. `retire_at` durably claims the spent range before
+                //    reading any pad byte. The ledger is the authoritative
+                //    pad-side replay check.
+                let pad_bytes = match self
+                    .pad_source
                     .as_mut()
                     .ok_or(OtpError::Malformed("OTP session missing pad"))?
-                    .take_at(offset_usize, padded_len)
-                    .map_err(|e| {
+                    .retire_at(offset_usize, padded_len)
+                {
+                    Ok(bytes) => bytes,
+                    Err(PadSourceError::Ledger(LedgerError::Overlap { .. })) => {
+                        return Err(OtpError::Replay)
+                    }
+                    Err(e) => {
                         self.failed = true;
-                        OtpError::Pad(e)
-                    })?;
+                        return Err(OtpError::from(e));
+                    }
+                };
                 xor_in_place(&mut masked, &pad_bytes);
                 masked.truncate(len_usize);
             }
@@ -655,6 +639,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::file_counter_path;
     use crate::pad::Direction;
     use std::env;
     use std::fs;
@@ -668,7 +653,8 @@ mod tests {
     fn test_ledger(tag: &str) -> Ledger {
         let path = env::temp_dir().join(format!("otp_{}_{}", tag, std::process::id()));
         let _ = fs::remove_file(&path);
-        Ledger::new([0x11; 16], Direction::AtoB, path).unwrap()
+        let _ = fs::remove_file(file_counter_path(&path));
+        Ledger::new_insecure_file_counter([0x11; 16], Direction::AtoB, path).unwrap()
     }
 
     fn pair(tag: &str) -> (Session, Session) {
@@ -818,7 +804,7 @@ mod tests {
     fn wrong_pad_fails_auth() {
         let mut tx = Session::otp(
             Pad::from_bytes(vec![1u8; 4096], [1u8; 16], Direction::AtoB),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [1u8; 16],
                 Direction::AtoB,
                 env::temp_dir().join(format!("otp_wp_tx_{}", std::process::id())),
@@ -829,7 +815,7 @@ mod tests {
         .unwrap();
         let mut rx = Session::otp(
             Pad::from_bytes(vec![2u8; 4096], [2u8; 16], Direction::AtoB),
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 [2u8; 16],
                 Direction::AtoB,
                 env::temp_dir().join(format!("otp_wp_rx_{}", std::process::id())),
@@ -847,7 +833,7 @@ mod tests {
     #[test]
     fn pad_ledger_mismatch_is_refused() {
         let pad = Pad::from_bytes(vec![0u8; 16], [1u8; 16], Direction::AtoB);
-        let ledger = Ledger::new(
+        let ledger = Ledger::new_insecure_file_counter(
             [2u8; 16],
             Direction::AtoB,
             env::temp_dir().join(format!("otp_mismatch_{}", std::process::id())),
@@ -908,17 +894,18 @@ mod tests {
     fn session_resumes_after_restart() {
         let path = env::temp_dir().join(format!("otp_resume_{}", std::process::id()));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(file_counter_path(&path));
 
         {
             let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
-            let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
+            let ledger = Ledger::new_insecure_file_counter([0x11; 16], Direction::AtoB, path.clone()).unwrap();
             let mut tx = Session::otp(pad, ledger, &KEY).unwrap();
             tx.seal(1, b"hello").unwrap();
         }
 
         // Restart: fresh pad bytes, same ledger on disk.
         let pad = Pad::from_bytes(vec![0x5A; 256], [0x11; 16], Direction::AtoB);
-        let ledger = Ledger::new([0x11; 16], Direction::AtoB, path.clone()).unwrap();
+        let ledger = Ledger::new_insecure_file_counter([0x11; 16], Direction::AtoB, path.clone()).unwrap();
         let mut tx = Session::otp(pad, ledger, &KEY).unwrap();
         let frame = tx.seal(2, b"world").unwrap();
         // Resumed at the high-water mark instead of replaying offset 0.
@@ -927,6 +914,7 @@ mod tests {
             OTP_BUCKETS[0] as u64
         );
         fs::remove_file(&path).ok();
+        fs::remove_file(file_counter_path(&path)).ok();
     }
 
     #[test]

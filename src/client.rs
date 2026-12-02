@@ -29,12 +29,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // a substituted pad file fails closed.
     let (pad_ab, meta_ab) = demo::load_pad(&dir, "pad_ab.otp", Direction::AtoB, &bundle)?;
     let (pad_ba, meta_ba) = demo::load_pad(&dir, "pad_ba.otp", Direction::BtoA, &bundle)?;
-    let ledger_ab = Ledger::new(
+    let ledger_ab = Ledger::new_insecure_file_counter(
         meta_ab.id,
         Direction::AtoB,
         demo::ledger_path(&dir, "client", Direction::AtoB),
     )?;
-    let ledger_ba = Ledger::new(
+    let ledger_ba = Ledger::new_insecure_file_counter(
         meta_ba.id,
         Direction::BtoA,
         demo::ledger_path(&dir, "client", Direction::BtoA),

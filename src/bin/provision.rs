@@ -103,7 +103,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         for direction in [Direction::AtoB, Direction::BtoA] {
             let path = demo::ledger_path(&dir, role, direction);
             if path.exists() {
-                fs::remove_file(path)?;
+                fs::remove_file(&path)?;
+            }
+            // The demo uses the explicit file-backed counter fallback; reset
+            // it so the freshly provisioned pads start at generation zero.
+            let counter = tcp_udp::file_counter_path(&path);
+            if counter.exists() {
+                fs::remove_file(counter)?;
             }
         }
     }

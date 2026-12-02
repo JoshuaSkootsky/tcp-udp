@@ -23,6 +23,7 @@ pub mod ledger;
 pub mod otp;
 pub mod pad;
 pub mod padfile;
+pub mod padsource;
 
 pub use bundle::{
     sign as sign_bundle, verify as verify_bundle, BundleError, BundleSpec, PadRef,
@@ -37,12 +38,13 @@ pub use handshake::{
 pub use kem::{
     Ciphertext, ClassicMcEliece6960119f, Kem, KemError, PublicKey, SecretKey, SharedSecret,
 };
-pub use ledger::{FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
+pub use ledger::{file_counter_path, FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
 pub use otp::{
     OtpError, Profile, Session, AEAD_ONLY_MAX_PLAINTEXT, OTP_BUCKETS, OTP_MAX_PLAINTEXT,
 };
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
+pub use padsource::{PadSource, PadSourceError};
 
 use std::fmt;
 

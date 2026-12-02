@@ -877,7 +877,7 @@ mod tests {
         let client_keys = pending.finish(&response).unwrap();
 
         let ledger = |tag: &str, direction| {
-            Ledger::new(
+            Ledger::new_insecure_file_counter(
                 match direction {
                     Direction::AtoB => AB_ID,
                     Direction::BtoA => BA_ID,

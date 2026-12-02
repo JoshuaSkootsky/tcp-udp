@@ -60,6 +60,29 @@ the KEM secret, every "a KEM break costs integrity, not confidentiality"
 claim in this document would be false, and the design would collapse to
 ordinary KEM-then-AEAD with extra steps. See "Pad provenance" below.
 
+### The three invariants
+
+Everything else in this document hangs off these; each is enforced in code,
+not by convention:
+
+1. **The KEM never carries pad material.** Pads are generated locally,
+   delivered out of band, and the manifest commits to them as
+   `{id, direction, length, SHA-256 commitment}` only. Enforced by
+   visibility: outside the crate, a pad exists only as a parsed, committed
+   pad file, and a KEM public key only comes from keygen or a verified
+   bundle — the manifest cannot carry arbitrary bytes.
+2. **One pad, one direction, one use.** Direction is bound into the pad-file
+   commitment (a pad accepted for A→B cannot be replayed as the B→A pad —
+   that would be a two-time pad), the bundle epoch is bound in as well (a pad
+   pair cannot be carried into a different signed bundle), and use-exactly-
+   once is enforced by the counter-gated ledger, not by convention.
+3. **The KEM's contract is liveness and session binding.** It is
+   *insufficient alone for authenticity*: the handshake mixes a provisioned
+   auth secret with the KEM secret before deriving session keys, and every
+   frame's AEAD associated data binds the session id, direction, pad id,
+   offset, and sequence. A KEM break is not forgery; it costs liveness and
+   availability.
+
 ## Status
 
 This is a research/demo baseline, not a deployable OTP system yet. The
@@ -86,8 +109,9 @@ confidentiality loss.
 * **AEAD-only profile.** Same framing and handshake without a pad. This is a
   convenience mode, not information-theoretically secure.
 * **Code-based KEM only.** Session keys come from Classic McEliece
-  `mceliece6960119f` mixed through KMAC256. There is no lattice assumption in
-  the confidentiality path.
+  `mceliece6960119f` mixed with a provisioned auth secret through KMAC256,
+  so neither a KEM break nor auth-secret compromise alone yields a session
+  key. There is no lattice assumption in the confidentiality path.
 * **Signed out-of-band bundle.** The KEM public key, both pad commitments,
   epoch, and expiry are signed with SLH-DSA (FIPS 205). Verification happens
   before the manifest is parsed; a bundle that fails the signature check or
@@ -118,6 +142,7 @@ a hard protocol requirement, not an implementation detail.
 ```text
 provision  ->  bundle.otp (SLH-DSA-signed manifest)
                anchor.vk   (pinned verifying key)
+               auth.secret (provisioning secret, mixed into every handshake)
                kem.pk/sk   (Classic McEliece)
                pad_ab/ba   (generated locally, delivered out of band)
                     |
@@ -135,8 +160,9 @@ client  <-- OTP-required echo frame -------  server
 * `src/kmac.rs`: SP 800-185 KMAC256 over cSHAKE256 (NIST vector tested).
 * `src/handshake.rs`: two-datagram handshake, transcript binding, replay cache.
 * `src/otp.rs`: `Session`, bucketing, nonce derivation, replay window.
-* `src/pad.rs`, `src/padfile.rs`, `src/ledger.rs`: burn-once pad, committed pad
-  file, burned-range ledger with atomic persistence.
+* `src/pad.rs`, `src/padfile.rs`, `src/ledger.rs`, `src/padsource.rs`:
+  burn-once pad, committed pad file, counter-gated burned-range ledger, and
+  the durable pad-consumption path.
 * `src/entropy.rs`: OS/hwrng mix with health tests and HKDF conditioning.
 * `src/main.rs`, `src/client.rs`: UDP demo; `src/bin/provision.rs`: demo setup.
 
@@ -148,10 +174,16 @@ a `SessionResponse` carrying a confirmation tag. Because Classic McEliece uses
 implicit rejection (a bad ciphertext yields a pseudorandom secret rather than an
 error), the confirmation tag is the actual authentication check.
 
-KMAC256 is keyed by the KEM shared secret and absorbs a length-prefixed
-transcript containing the version, algorithm id, profile, pinned public-key
-fingerprint, both pad ids, both nonces, the timestamp, and the KEM ciphertext.
-Direction keys and the confirmation tag use separate customization strings.
+KMAC256 is keyed by the **provisioned auth secret** (a 32-byte secret
+distributed out of band alongside the pads, never a pad slice) and absorbs
+the KEM shared secret plus a length-prefixed transcript containing the
+version, algorithm id, profile, pinned public-key fingerprint, both pad ids,
+both nonces, the timestamp, and the KEM ciphertext. Direction keys, the
+session id, and the confirmation tag use separate customization strings.
+Neither the KEM secret nor the auth secret alone yields the session keys:
+a KEM break is not forgery by itself. Every frame's AEAD associated data
+binds the session id, direction, pad id, offset, sequence, and lengths, so
+frames cannot be moved between handshakes or directions.
 
 ## Threat model and failure limits
 
@@ -159,9 +191,10 @@ Direction keys and the confirmation tag use separate customization strings.
 | --- | --- | --- |
 | Pad XOR | Pad is never reused; pad stays secret and independent of the KEM | Reused ranges lose confidentiality; pad compromise is total for those ranges |
 | AES-256-GCM | AES-GCM is secure | Forged frames; integrity loss. Pad confidentiality survives, but an attacker can force pad burn |
-| Classic McEliece | Code-based hardness | Integrity and availability loss: an attacker can force pad burn. **Not** a confidentiality break |
+| Classic McEliece | Code-based hardness (contested; see "KEM status") | Liveness and availability loss: an attacker can force pad burn. **Not** a confidentiality break, and not forgery by itself while the auth secret holds |
+| Provisioned auth secret | The 32-byte out-of-band secret stays secret | With the KEM secret too: forgery and forced pad burn. Alone: nothing without the session secret |
 | KMAC256 | Keccak is secure | Session key recovery, hence integrity loss; pad confidentiality survives |
-| SLH-DSA bundle | Hash-based signatures and a pinned anchor key | Total compromise: an attacker can substitute their KEM key and pad commitments |
+| SLH-DSA bundle | Hash-based signatures and a pinned anchor key | Total compromise: an attacker can substitute their KEM key, auth secret, and pad commitments |
 | Entropy source | hwrng/OS entropy is unpredictable | Pad/key predictability; confidentiality and integrity loss |
 | Ledger | Local storage integrity | Rollback or tail truncation can replay spent ranges; **total confidentiality loss for the replayed ranges** |
 
@@ -274,12 +307,12 @@ These are the reasons the project is not deployable yet, in priority order:
   key. A root anchor certifying short-lived bundle-signing keys (or an
   equivalent rotation chain) is needed; today a compromised anchor means
   re-provisioning every device by hand.
-* **No hybrid KEM.** The current backend is a single code-based KEM. A
-  X25519 + ML-KEM hybrid would add a classical fallback and hedge
-  implementation risk; it would put a lattice assumption on the
-  integrity/availability path, which is acceptable only because the pad
-  remains independent. This is a design decision to make before more code
-  depends on the current shape.
+* **No hybrid KEM (a recorded non-decision).** No X25519/ML-KEM hybrid is
+  used, because a KEM break here costs forgery and liveness, not
+  confidentiality — hybridisation would buy a property this architecture
+  does not need. The provisioned auth secret already provides the "neither
+  input alone" property on the integrity path. Revisit only if the KEM's role
+  grows beyond session binding.
 * **Bundle allocation is bounded by input, not by an absolute cap.** Handshake
   decoders check exact lengths and the 1200-byte datagram cap before
   allocating. The bundle verifier checks lengths and trailing bytes and only
@@ -290,37 +323,97 @@ These are the reasons the project is not deployable yet, in priority order:
 
 ## Roadmap
 
-The revised order reflects failure cost, not novelty:
+The order reflects failure cost and reversibility, not novelty:
 
 1. **Ledger hardening (in progress).** Already landed: the counter-gated ledger,
    `PadSource` as the only pad-consumption path, exact counter-advance checks,
    pad id/direction validation, propagated directory-fsync failures, and
    rollback/interrupted-claim/deletion tests. Remaining: a real TPM/secure
    element counter implementation, an end-of-stream/truncation marker, and a
-   single-writer lock or ownership check.
-2. **CI with teeth.** ASan/Miri, KATs against official ACVP vectors (SLH-DSA and
-   the KEM), a fuzz corpus seeded from provisioned demo bundles, and a nightly
-   fuzz job with a time budget. Constant-time and zeroization review belongs
-   here.
-3. **Hybrid KEM and revocation.** X25519 + ML-KEM behind the `Kem` trait, and a
-   root-to-short-lived-signer chain for bundle rotation. Both are shape
-   decisions best made before more code depends on the current interfaces.
-4. **HQC.** Whenever FIPS 207 lands. The `Kem` trait and transcript are already
-   the seam; its ~4.5 KB ciphertext will need datagram reassembly.
+   single-writer lock or ownership check. Still the only catastrophic failure
+   mode.
+2. **KEM decision gate.** Advertised category correctness for the shipped
+   parameter set, documented implementation lineage (which crate, which
+   version, which compiler — `classic-mceliece-rust` 3.1.0 is pure Rust and
+   KAT-tested, not the stale PQClean/PQCrypto lineage), and timing tests on
+   the release binaries that actually ship — decapsulation is the
+   secret-dependent operation, and there is now a remote-timing attack class
+   against it. A dudect/TIMECOP-style harness is the goal.
+3. **CI with teeth.** Partially landed (stable tests, clippy, Miri, a
+   nightly fuzz job with a generated seed corpus). Remaining: ASan, KATs
+   against official ACVP vectors (SLH-DSA and the KEM), and constant-time /
+   zeroization review.
+4. **Hybrid: a recorded non-decision.** No X25519/ML-KEM hybrid is used,
+   because a KEM break here costs forgery and liveness, not confidentiality —
+   hybridisation would buy a property the architecture does not need. The
+   provisioned auth secret already provides the "neither input alone"
+   property on the integrity path.
+5. **HQC: the written deprecation contingency.** Promoted from "eventual
+   second backend" because there is now a national advisory with a date on
+   it. The trigger below, not KEM diversity, is the justification. Its
+   ~4.5 KB ciphertext will need datagram reassembly; the `Kem` trait and
+   transcript are already the seam.
+6. **Revocation.** A root anchor certifying short-lived bundle-signing keys,
+   so a compromised anchor does not mean re-provisioning every device by
+   hand. The epoch floor handles rollback only.
 
-### Post-quantum status (late 2026)
+### KEM status (late 2026)
 
-* Classic McEliece was standardized in ISO/IEC 18033-2 Amd 2 (June 2026), but
-  BSI's September 2026 guidance advises against new deployments pending a
-  TR-02102-1 revision (Goppa distinguisher/key-recovery work, ePrint 2026/1630;
-  the cost model is disputed). The shipping backend is therefore standardized
-  but under active deployment caution, and the Rust implementation is
-  unaudited.
-* HQC was selected in March 2025 for FIPS 207; no draft was available as of
-  November 2026. It is the intended second backend.
-* SLH-DSA is final (FIPS 205). The `slh-dsa` crate is active but unaudited;
-  treat that as dependency risk, not a reason to skip verification. SHAKE-128s
-  is the demo/anchor set; SHAKE-128f exists for fast tests.
+This is the paragraph a reviewer will check first, so it is written to be
+checkable.
+
+Classic McEliece is **not a NIST standard and is not on a NIST track.** NIST
+IR 8545 (March 2025) selected HQC as the only fourth-round KEM and states
+that Classic McEliece is no longer under consideration for standardization in
+the current NIST process — while expressing continued confidence in its
+security and identifying its fit for "applications in which a public key can
+be transferred once and then used for several encapsulations," which is
+exactly this project's provisioning shape. Classic McEliece was subsequently
+specified in **ISO/IEC 18033-2:2006/Amd 2:2026** (published 5 June 2026,
+Clause 13; the amendment excludes `mceliece348864`), and NIST has said it may
+consider a standard based on the ISO specification.
+
+This project does **not** describe that as a conservative choice. A 2026
+line of structural work on binary Goppa codes — building on the
+Ghoshal–Ishai–Jain–Sun Holdout/Hermite distinguisher — has produced
+conditional key-recovery cost estimates far below the targeted categories:
+per-run figures of roughly 2^89–2^98 bit operations (2^107–2^117
+memory-charged), and 2^99–2^102 for the BSI-recommended sets, against a
+targeted Category 5 reference of 2^272. These are **conditional,
+model-dependent estimates, not demonstrated key recoveries** — the underlying
+heuristics have been tested only on instances tens of thousands to hundreds
+of thousands of times smaller than the target, and the spread between cost
+models is itself about thirty bits — but on **29 September 2026 BSI advised
+that Classic McEliece should no longer be used in new developments**, while
+recording that the published results do not yet enable a practical attack on
+its recommended parameter sets. `mceliece6960119` targets **NIST Category 5**
+per the round-4 submission's own table (the submission's Category 3 claim for
+`mceliece460896` is the one NIST disputes; this project does not use that
+set).
+
+**Consequently this project treats the KEM as a liveness and session-binding
+mechanism, not a confidentiality mechanism.** Because pad material never
+transits the KEM, none of the above degrades confidentiality; the exposed
+properties are forgery and liveness. The backend sits behind the `Kem` trait
+so that replacing it is a configuration change, and the handshake mixes a
+provisioned auth secret with the KEM secret so a KEM break alone is not even
+forgery.
+
+**Migration trigger.** We will move the default backend to HQC when (a) NIST
+publishes an HQC standard (FIPS 207), or (b) any peer begins requiring a
+BSI-conformant configuration, or (c) a demonstrated key recovery for our
+parameter set is published. Until then, Classic McEliece remains the default
+because it is the best fit for provision-once, encapsulate-many — and it is
+behind a trait precisely so that this paragraph stays cheap to keep.
+
+Other primitives:
+
+* **HQC** is the migration target above; code-based, selected by NIST in
+  March 2025, standard pending.
+* **SLH-DSA** is final (FIPS 205). The `slh-dsa` crate is active but
+  unaudited; treat that as dependency risk, not a reason to skip
+  verification. SHAKE-128s is the demo/anchor set; SHAKE-128f exists for
+  fast tests.
 
 ## Demo
 
@@ -358,6 +451,7 @@ file permissions. The source-address check in the demo is not authentication.
 | --- | --- |
 | `anchor.vk` | Pinned SLH-DSA verifying key |
 | `anchor.sk` | SLH-DSA signing key (provisioning only) |
+| `auth.secret` | 32-byte provisioning secret mixed into every handshake |
 | `kem.pk` / `kem.sk` | Classic McEliece keypair |
 | `pad_ab.otp` / `pad_ba.otp` | Committed pad files, one per direction |
 | `bundle.otp` | Signed manifest |
@@ -435,8 +529,15 @@ nightly fuzz run, are roadmap item 2.
   (`mceliece6960119f`). Code-based: security rests on decoding random binary
   Goppa codes, an assumption with four decades of study and no lattice
   structure. Its ~1 MiB public key lives in the out-of-band bundle; its
-  194-byte ciphertext fits one datagram. ISO-standardized in 2026, but under
-  active BSI deployment caution (see the PQC status section).
+  194-byte ciphertext fits one datagram. ISO-standardized in June 2026 and
+  targeted at NIST Category 5, but under an active BSI advisory against new
+  deployments (see the "KEM status" section) — which is why, here, it is a
+  liveness and session-binding mechanism and never a confidentiality one.
+* **ISD — Information-Set Decoding.** The generic attack on
+  syndrome-decoding: guess an error-free information set, solve, repeat.
+  Classic McEliece historically set its parameters against ISD; the 2026
+  structural line of work is interesting precisely because it claims costs
+  *below* ISD, conditionally.
 * **ML-KEM.** FIPS 203, the standardized *lattice* KEM (formerly
   CRYSTALS-Kyber), and the mainstream PQC choice. **Not used here.** It would
   appear only in a planned hybrid (roadmap item 3), and only on the
@@ -464,6 +565,12 @@ nightly fuzz run, are roadmap item 2.
 * **FIPS 203 / 205 / 207.** US federal standards: 203 = ML-KEM, 205 = SLH-DSA
   (final), 207 = the HQC standard (draft pending). Cited here as the
   catalog entries for each algorithm's status.
+* **NIST security category.** A coarse comparison scale, not a bit count:
+  Category 1/3/5 means "as hard as brute-forcing an AES-128/192/256 key."
+  Advertising a category is a claim about the *reference computation*, and
+  NIST has overruled submitters on it before (`mceliece460896` was claimed
+  Category 3, assessed 2) — so this project states categories as the
+  submission's own table gives them and avoids the disputed set.
 * **PQC — Post-Quantum Cryptography.** Crypto designed to resist quantum
   computers. Shor's algorithm breaks RSA and elliptic curves; Grover's merely
   halves symmetric strength, which is why AES-256 needs no replacement, only
@@ -505,8 +612,16 @@ nightly fuzz run, are roadmap item 2.
 * **Bucketing.** Plaintext is padded up to 64/256/1024 bytes before XOR, so
   the wire reveals the bucket, not the exact length, and one frame's pad cost
   is bounded and predictable.
+* **Provisioned auth secret.** A 32-byte secret distributed out of band
+  alongside the pads — a separate file, never a slice of pad material. The
+  handshake keys its KMAC with it, so a KEM break alone is not forgery.
+* **Session id.** A public 16-byte value derived per handshake and bound into
+  every frame's AEAD associated data, so frames cannot be replayed across
+  handshakes. Not a secret.
 * **Epoch / rollback floor.** A monotonic number in the bundle, signed; each
   peer persists the highest epoch it has accepted and refuses older bundles.
+  The pad-file commitment also binds the epoch, so pads cannot travel between
+  bundle generations.
 
 ### Testing and infrastructure
 

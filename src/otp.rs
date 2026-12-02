@@ -42,16 +42,26 @@
 //!
 //! # Nonce uniqueness domain
 //!
-//! The nonce is derived with HKDF-SHA256 from a per-session `nonce_key`:
+//! With AES-256-GCM, a repeated nonce under one key is not a degradation
+//! but a break: keystream reuse plus effectively universal forgery. The
+//! nonce is therefore a pure function of session and frame position —
+//! never random, never caller-supplied — derived as
+//! `HKDF-SHA256(nonce_key, session_id || counter)`:
 //!
-//! * **OTP profile:** `nonce = HKDF(nonce_key, pad_offset)`. Each offset is
-//!   claimed exactly once in the ledger, so `(pad_id, offset)` never repeats.
-//!   The nonce domain is therefore the pad, and survives restarts.
-//! * **AEAD-only profile:** `nonce = HKDF(nonce_key, seq)`. The caller must
-//!   keep `seq` strictly increasing for the lifetime of the key (the session
-//!   enforces this on the sender). Phase 3 must derive a fresh AEAD key per
-//!   session; reusing a key across sessions while restarting `seq` at 0 would
-//!   be catastrophic GCM nonce reuse.
+//! * **OTP profile:** `counter = pad_offset`. Each offset is claimed exactly
+//!   once in the ledger, so `(pad_id, offset)` never repeats for the life of
+//!   the pad, across restarts and across rekeys that resume the same ledger.
+//! * **AEAD-only profile:** `counter = seq`, and the session rejects a
+//!   non-increasing `seq` on the sender.
+//! * Both are additionally bound to `session_id`, which is derived per
+//!   handshake over a transcript containing fresh 256-bit nonces, so two
+//!   distinct handshakes structurally cannot share a session id. A caller
+//!   who wrongly reuses one *key* across two sessions therefore still gets
+//!   disjoint nonce spaces unless they also force the same session id —
+//!   which the handshake makes unrepresentable.
+//! * The counter cannot wrap within a pad: the OTP counter is a pad byte
+//!   offset bounded by the pad's length, and the AEAD-only counter is a
+//!   `u64` sequence number.
 //!
 //! # Frame layout (all integers big-endian)
 //!
@@ -247,10 +257,19 @@ fn derive_session_keys(
 /// The counter's uniqueness domain is the caller's responsibility: pad
 /// offset for OTP (ledger-enforced), `seq` for AEAD-only (sender-enforced
 /// monotonicity + a fresh key per session).
-fn derive_nonce(nonce_key: &[u8; 32], counter: u64) -> [u8; NONCE_LEN] {
+/// Derives the GCM nonce for one frame.
+///
+/// `info = session_id || counter` (both big-endian), so the nonce is a pure
+/// function of the session and the frame's position: never random, never
+/// caller-supplied. `counter` is the pad offset (OTP) or the sequence number
+/// (AEAD-only).
+fn derive_nonce(nonce_key: &[u8; 32], session_id: &[u8; 16], counter: u64) -> [u8; NONCE_LEN] {
     let hk = Hkdf::<Sha256>::from_prk(nonce_key).expect("nonce key is a 32-byte PRK");
+    let mut info = [0u8; 16 + 8];
+    info[..16].copy_from_slice(session_id);
+    info[16..].copy_from_slice(&counter.to_be_bytes());
     let mut nonce = [0u8; NONCE_LEN];
-    hk.expand(&counter.to_be_bytes(), &mut nonce)
+    hk.expand(&info, &mut nonce)
         .expect("12 bytes is a valid HKDF-SHA256 output length");
     nonce
 }
@@ -537,8 +556,8 @@ impl Session {
         // OTP nonces are scoped to the pad offset (never reused); AEAD-only
         // nonces are scoped to seq (sender monotonicity enforced above).
         let nonce = match self.profile {
-            Profile::OtpRequired => derive_nonce(&self.nonce_key, offset),
-            Profile::AeadOnly => derive_nonce(&self.nonce_key, seq),
+            Profile::OtpRequired => derive_nonce(&self.nonce_key, &self.session_id, offset),
+            Profile::AeadOnly => derive_nonce(&self.nonce_key, &self.session_id, seq),
         };
         let aad = build_aad(
             self.profile,
@@ -954,6 +973,38 @@ mod tests {
         assert!(matches!(rx.open(&frame2), Err(OtpError::Auth)));
         assert_eq!(rx.pad_remaining().unwrap(), before);
         assert_eq!(rx.ledger_ranges().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nonce_is_bound_to_the_session() {
+        // The structural anti-nonce-reuse guarantee, isolated: same key,
+        // same pad bytes, same offset, same seq — only the session id
+        // differs, so any divergence in the frame is attributable to the
+        // session id being mixed into the nonce (and the AAD).
+        let id = [0x44u8; 16];
+        let seal_with = |sid: &[u8; 16]| {
+            let path =
+                env::temp_dir().join(format!("otp_nonce_tx_{}_{}", std::process::id(), sid[0]));
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(file_counter_path(&path));
+            let mut tx = Session::otp_with_session(
+                Pad::from_bytes(vec![0x5A; 1024], id, Direction::AtoB),
+                Ledger::new_insecure_file_counter(id, Direction::AtoB, path).unwrap(),
+                &KEY,
+                sid,
+            )
+            .unwrap();
+            tx.seal(1, b"same key, same offset").unwrap()
+        };
+
+        let frame1 = seal_with(&[1u8; 16]);
+        let frame2 = seal_with(&[2u8; 16]);
+        // Nonce field diverges...
+        assert_ne!(&frame1[22..34], &frame2[22..34]);
+        // ...and therefore the ciphertext under the identical pad bytes
+        // diverges too. Cross-session *rejection* on the receiver is covered
+        // by session_binding_mismatch_is_rejected.
+        assert_ne!(&frame1[34..], &frame2[34..]);
     }
 
     #[test]

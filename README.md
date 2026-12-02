@@ -200,6 +200,7 @@ frames cannot be moved between handshakes or directions.
 | --- | --- | --- |
 | Pad XOR | Pad is never reused; pad stays secret and independent of the KEM | Reused ranges lose confidentiality; pad compromise is total for those ranges |
 | AES-256-GCM | AES-GCM is secure | Forged frames; integrity loss. Pad confidentiality survives, but an attacker can force pad burn |
+| GCM nonce uniqueness | Nonce = HKDF(nonce_key, session_id ‖ counter), never random, never caller-supplied; counter is the ledger-unique pad offset (OTP) or a u64 seq (AEAD-only) | A repeated nonce under one key is keystream reuse plus effectively universal forgery. Structurally prevented: distinct handshakes cannot share a session id, offsets never repeat within a pad, and neither counter can wrap within a pad |
 | Classic McEliece | Code-based hardness (contested; see "KEM status") | Liveness and availability loss: an attacker can force pad burn. **Not** a confidentiality break, and not forgery by itself while the auth secret holds |
 | Provisioned auth secret | The 32-byte out-of-band secret stays secret | With the KEM secret too: forgery and forced pad burn. Alone: nothing without the session secret |
 | KMAC256 | Keccak is secure | Session key recovery, hence integrity loss; pad confidentiality survives |
@@ -231,6 +232,20 @@ that consumes pad without a durable claim:
   work) -> AEAD verify -> replay window (a fixed 64-entry bitmap, not a
   growable structure) -> `PadSource::retire_at` -> ledger claim (counter +
   fsync) -> pad `take_at` -> XOR -> return plaintext.
+
+Two accepted tradeoffs on that path, written down rather than discovered:
+
+* **The spent-range check is a state oracle.** A frame naming an
+  already-retired offset is answered `Replay` before any AEAD work, so an
+  active prober can learn how far pad consumption has progressed. Low
+  severity — offsets are public in every frame header on the wire, so the
+  information is available to any eavesdropper anyway — and it is the price
+  of rejecting known-spent ranges without paying for an AES-GCM invocation.
+* **The window bounds reordering, not ordering.** A frame delayed by more
+  than 64 frames is rejected; within the window, order is the application's
+  problem. That is an explicit availability/latency tradeoff, chosen over
+  strict sequencing, which would convert one lost datagram into a
+  head-of-line block for the whole stream.
 
 The ordering is therefore **persist before release** on both sides:
 
@@ -363,27 +378,70 @@ The order reflects failure cost and reversibility, not novelty:
    exists: restore a snapshot of the ledger while the counter stays live, and
    assert the pad is burned rather than re-served. Still the only
    catastrophic failure mode.
+
+   The startup rule and its two policy decisions, made now rather than at
+   implementation time:
+
+   ```text
+   on startup:
+     floor = counter_read()
+     if ledger.high_water < floor:      # behind the floor: stale snapshot
+        burn_forward(ledger, floor)     # decision 1a
+        warn(gap = floor - ledger.high_water, lifetime_burn_forwards += 1)
+   ```
+
+   * **1a — burn forward, loudly.** Availability is kept, the gap is burned,
+     and a *lifetime burn-forward counter* is maintained. A nonzero count is
+     the signal that someone restored a snapshot; it makes the rollback
+     visible instead of silent. Refusing to start is the safer alternative
+     and remains available as a configuration, but burn-forward is the
+     default because it fails in the safe direction while keeping the
+     channel alive.
+   * **1b — the counter is optional, and the mode is named and emitted.**
+     Devices with a secure element run floor mode; devices without one run
+     the file-backed counter and are *vulnerable to rollback* — the README
+     says so in exactly those words, and the binary prints its mode at
+     startup so an operator always knows which guarantee they have.
+     Leaving this implicit would mean users do not know which mode they are
+     in; making it mandatory would kill the deployment story.
 2. **Doc surgery.** Done: the security-category claim is removed from the
    argument position (provenance only), the 2^99–2^742 estimate spread
    replaces it, algorithmic and implementation risk are separated, and the
    hybrid non-decision is restated against BSI's hybrid-only posture.
-3. **Canonicalization.** Done, and deliberately done before any KAT pinning:
-   the KMAC master input is length-prefixed per field, and the epoch sits
-   inside the SLH-DSA-signed manifest tail, so the rollback floor compares
-   against a signed epoch and pads cannot cross bundle generations.
+3. **Canonicalization and format freeze.** The KMAC master input is
+   length-prefixed per field, the GCM nonce is derived as
+   `HKDF(nonce_key, session_id ‖ counter)`, and the epoch sits inside the
+   SLH-DSA-signed manifest tail — all deliberately done before any KAT
+   pinning. **As of the first published KAT, pad-file format v2, ledger
+   format v2, and the KMAC/nonce derivations are frozen.** Both file formats
+   already carry a version byte that the parser *checks* (not a name in a
+   filename), so a future preimage change fails as `BadVersion` at the
+   right layer instead of a subtle incompatibility. One consequence,
+   accepted out loud: the big-endian length framing in the KMAC input is
+   now a compatibility commitment, not a stylistic choice — prefix-freeness
+   was the requirement, but after freezing, endianness is permanent.
 4. **KEM decision gate.** Documented implementation lineage (which crate,
    which version, which compiler — `classic-mceliece-rust` 3.1.0 is pure
    Rust and KAT-tested, not the stale PQClean/PQCrypto lineage the
    submitters themselves call stale), and timing tests on the release
    binaries that actually ship — decapsulation is the secret-dependent
-   operation, and there is now a remote-timing attack class against it. A
-   dudect/TIMECOP-style harness is the goal.
-5. **HQC: the written deprecation contingency.** Promoted from "eventual
-   second backend" because there is now a national advisory with a date on
-   it. The migration trigger, not KEM diversity, is the justification. Its
-   ~4.5 KB ciphertext will need datagram reassembly; the `Kem` trait and
-   transcript are already the seam.
-6. **KATs, split by what actually exists.** CAVP validates Approved
+   operation, and there is now a remote-timing attack class against it.
+   The harness criterion is decided before the harness exists, because
+   this is where timing work usually dies:
+   * **Not in PR CI.** Shared runners have no timing stability; a gating
+     timing test there is a flake generator. PR CI gets build-and-smoke
+     only.
+   * **Nightly on a pinned machine, gating, with a committed baseline.**
+     Fail on |t| > 10 sustained across N runs; any waiver must name the
+     compiler version and target.
+   * **The artifact is the report, not the pass.** The committed baseline
+     records implementation, version, compiler, date, and t-statistic —
+     that answers the lineage question permanently.
+   * **Stated honestly: a detector, not a proof.** Passing dudect does not
+     establish constant-timeness; it fails to detect a leak of this shape
+     at this sample size. Binary-level testing is a mitigation, which is
+     the Classic McEliece team's own position.
+5. **KATs, split by what actually exists.** CAVP validates Approved
    algorithms only: SLH-DSA (FIPS 205) has official ACVP vectors — use them.
    Classic McEliece is not an Approved algorithm, so no ACVP coverage exists
    or will; the equivalents are the submission's round-4 KAT files and
@@ -391,9 +449,29 @@ The order reflects failure cost and reversibility, not novelty:
    on encaps/decaps for each supported set, which catches
    PQClean-lineage divergence directly and is a stronger signal than a
    static KAT. ASan and constant-time/zeroization review ride along here.
-7. **Revocation.** A root anchor certifying short-lived bundle-signing keys,
-   so a compromised anchor does not mean re-provisioning every device by
-   hand. The epoch floor handles rollback only.
+6. **KEM conformance suite.** The cheap thing that keeps the HQC option
+   genuinely open is not a backend — it is the trait conformance suite any
+   backend must pass: transcript binding, session-id agreement,
+   mismatched-auth-secret rejection, KAT agreement, and the
+   implicit-rejection behavior. Written now against Classic McEliece, so
+   "add HQC" really is a configuration change — and so the `Kem` seam is
+   proven to be one *before* it is needed under a deadline, not during one.
+   Highest value, lowest cost, most likely to be skipped; hence on the list
+   by name.
+7. **HQC: the written deprecation contingency.** Promoted from "eventual
+   second backend" because there is now a national advisory with a date on
+   it. The migration trigger, not KEM diversity, is the justification. Its
+   ~4.5 KB ciphertext will need datagram reassembly; the `Kem` trait and
+   transcript are already the seam. Whether the second backend ships at all
+   is explicitly **not decided yet** — it is downstream of the format freeze
+   and the conformance suite, and the trigger list already says when it
+   becomes urgent.
+8. **Revocation — deferred by decision.** A root anchor certifying
+   short-lived bundle-signing keys, so a compromised anchor does not mean
+   re-provisioning every device by hand. The epoch floor handles rollback
+   only. Granularity is not being decided now: it is downstream of the
+   format freeze and the conformance suite, and deciding it with less
+   information than those provide would be deciding it badly.
 
 ### KEM status (late 2026)
 
@@ -687,9 +765,10 @@ nightly fuzz run, are roadmap item 2.
 * **Provisioned auth secret.** A 32-byte secret distributed out of band
   alongside the pads — a separate file, never a slice of pad material. The
   handshake keys its KMAC with it, so a KEM break alone is not forgery.
-* **Session id.** A public 16-byte value derived per handshake and bound into
-  every frame's AEAD associated data, so frames cannot be replayed across
-  handshakes. Not a secret.
+* **Session id.** A public 16-byte value derived per handshake and bound
+  into every frame's AEAD associated data **and nonce derivation**, so
+  frames cannot be replayed across handshakes and two sessions sharing a
+  key (a caller error) still get disjoint GCM nonce spaces. Not a secret.
 * **Epoch / rollback floor.** A monotonic number in the bundle, signed; each
   peer persists the highest epoch it has accepted and refuses older bundles.
   The pad-file commitment also binds the epoch, so pads cannot travel between

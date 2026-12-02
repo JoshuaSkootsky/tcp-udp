@@ -26,8 +26,8 @@ pub mod padfile;
 pub mod padsource;
 
 pub use bundle::{
-    sign as sign_bundle, verify as verify_bundle, BundleError, BundleSpec, PadRef,
-    SignatureScheme, SlhDsaShake128f, SlhDsaShake128s, TrustAnchor, VerifiedBundle,
+    sign as sign_bundle, verify as verify_bundle, BundleError, BundleSpec, PadRef, SignatureScheme,
+    SlhDsaShake128f, SlhDsaShake128s, TrustAnchor, VerifiedBundle,
 };
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};
@@ -38,9 +38,12 @@ pub use handshake::{
 pub use kem::{
     Ciphertext, ClassicMcEliece6960119f, Kem, KemError, PublicKey, SecretKey, SharedSecret,
 };
-pub use ledger::{file_counter_path, FileCounter, Ledger, LedgerError, MonotonicCounter, Range};
+pub use ledger::{
+    file_counter_path, CounterMode, FileCounter, Ledger, LedgerError, MonotonicCounter, Range,
+};
 pub use otp::{
-    OtpError, Profile, Session, AEAD_ONLY_MAX_PLAINTEXT, OTP_BUCKETS, OTP_MAX_PLAINTEXT,
+    Budget, OtpError, Profile, Quote, Session, AEAD_ONLY_MAX_PLAINTEXT, OTP_BUCKETS,
+    OTP_MAX_PLAINTEXT,
 };
 pub use pad::{Direction, Pad, PadError, PadId};
 pub use padfile::{PadFileError, PadMeta};
@@ -115,12 +118,12 @@ impl Packet {
     /// Fails if the serialized length would exceed [`MAX_DATAGRAM_SIZE`], so
     /// one packet can never force IP fragmentation.
     pub fn serialize(&self) -> Result<Vec<u8>, PacketError> {
-        let total = PACKET_HEADER_LEN
-            .checked_add(self.payload.len())
-            .ok_or(PacketError::DatagramTooLarge {
+        let total = PACKET_HEADER_LEN.checked_add(self.payload.len()).ok_or(
+            PacketError::DatagramTooLarge {
                 len: usize::MAX,
                 max: MAX_DATAGRAM_SIZE,
-            })?;
+            },
+        )?;
         if total > MAX_DATAGRAM_SIZE {
             return Err(PacketError::DatagramTooLarge {
                 len: total,
@@ -156,8 +159,7 @@ impl Packet {
         plaintext: &[u8],
     ) -> Result<EncryptedMessage, String> {
         let key = kdf::derive_key(password, salt)?;
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
 
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
@@ -191,8 +193,7 @@ impl Packet {
             ));
         }
         let key = kdf::derive_key(password, salt)?;
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Invalid key: {e:?}"))?;
 
         cipher
             .decrypt(

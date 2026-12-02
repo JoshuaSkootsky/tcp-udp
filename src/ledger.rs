@@ -80,6 +80,24 @@ impl From<io::Error> for LedgerError {
     }
 }
 
+/// How the counter backing a ledger is implemented. This is the mode a
+/// deployment must **emit at startup** (roadmap item 1b): it tells an
+/// operator which rollback guarantee they actually have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterMode {
+    /// A TPM / secure-element NV counter. Cannot be rolled back by software;
+    /// the counter is a floor and the ledger may be ahead of it, never
+    /// behind.
+    HardwareFloor,
+    /// The explicitly insecure file-backed fallback. Survives crashes, not an
+    /// attacker with write access, who can roll the counter back with the
+    /// ledger.
+    FileBacked,
+    /// A custom counter implementation that did not report its mode. Consult
+    /// that implementation before relying on any rollback guarantee.
+    Unknown,
+}
+
 /// Extension point for a monotonic counter (TPM NV counter in production).
 ///
 /// The counter must be dedicated to one ledger. `increment` must be durable
@@ -88,6 +106,11 @@ impl From<io::Error> for LedgerError {
 pub trait MonotonicCounter: Send {
     fn read(&self) -> u64;
     fn increment(&mut self, by: u64) -> io::Result<()>;
+    /// How this counter is backed, so callers can report (and refuse to
+    /// over-claim) their rollback guarantee. Default: `Unknown`.
+    fn mode(&self) -> CounterMode {
+        CounterMode::Unknown
+    }
 }
 
 /// Best-effort file-backed counter.
@@ -121,6 +144,10 @@ impl FileCounter {
 impl MonotonicCounter for FileCounter {
     fn read(&self) -> u64 {
         self.value
+    }
+
+    fn mode(&self) -> CounterMode {
+        CounterMode::FileBacked
     }
 
     fn increment(&mut self, by: u64) -> io::Result<()> {
@@ -407,6 +434,11 @@ impl Ledger {
     /// Counter value at the last durable claim.
     pub fn counter_value(&self) -> u64 {
         self.counter_value
+    }
+
+    /// How the backing counter is implemented; see [`CounterMode`].
+    pub fn counter_mode(&self) -> CounterMode {
+        self.counter.mode()
     }
 
     /// Durably persists the ledger. Crash-safe: temp file -> fsync ->

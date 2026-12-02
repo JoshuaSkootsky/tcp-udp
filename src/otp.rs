@@ -335,6 +335,73 @@ impl ReplayWindow {
     }
 }
 
+/// Point-in-time budget for one OTP session's pad, taken in a single read.
+///
+/// **Consistency:** built under one shared borrow of the session's
+/// `PadSource`, so every field describes the same instant. Any `seal`/`open`
+/// mutates the pad and invalidates the snapshot — treat this as a read-only
+/// view, never as a reservation.
+///
+/// **Authority:** these numbers describe *your* send budget (for the
+/// direction this session covers) as fact. What you can *receive* is the
+/// peer's budget, which you cannot observe: both peers hold the same pad
+/// files, so a caller may report `total_len - high_water` of its
+/// receive-direction pad as an **upper bound** on the peer's remaining
+/// budget — the peer may have burned more that never arrived — and it must
+/// be labelled as inference when shown to a user.
+///
+/// **Counts, not rates:** there are deliberately no timestamps here. The
+/// ledger records a monotonic claim sequence, never wall-clock time; a rate
+/// extrapolated from a clock an attacker can restore is false comfort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// The pad this session consumes.
+    pub pad_id: PadId,
+    /// Direction of this session (A→B or B→A).
+    pub direction: Direction,
+    /// Total pad size as provisioned.
+    pub total_len: usize,
+    /// Furthest offset durably consumed.
+    pub high_water: usize,
+    /// Bytes left to consume sequentially.
+    pub remaining_bytes: usize,
+    /// Guaranteed whole maximum-size frames remaining
+    /// (`remaining_bytes / OTP_MAX_PLAINTEXT`).
+    pub remaining_frames: usize,
+    /// Largest plaintext one frame can carry (`OTP_MAX_PLAINTEXT`).
+    pub max_frame_bytes: usize,
+    /// Number of durably retired ranges (claims ever made on this pad).
+    pub claimed_ranges: usize,
+    /// How the ledger's counter is backed — this is the rollback guarantee
+    /// the deployment actually has, and it must be surfaced, not assumed.
+    pub counter_mode: crate::ledger::CounterMode,
+    /// Counter value at the last durable claim.
+    pub counter_value: u64,
+}
+
+/// Advisory cost of one [`Session::seal`] — advisory and non-binding.
+///
+/// `quote` does not reserve anything: between calling it and sealing, the
+/// budget can change. `seal` remains the authority, and its
+/// `OtpError::Exhausted { needed, remaining }` error carries the same numbers
+/// at the moment of failure.
+///
+/// `shortfall` is `Some(bytes_short)` when the pad cannot cover the request;
+/// `None` with `feasible == false` means the request itself exceeds the frame
+/// cap and will fail with `OtpError::TooLarge` regardless of budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quote {
+    /// Plaintext length the caller asked about.
+    pub requested: usize,
+    /// Pad bytes one seal of `requested` would consume (the bucket size);
+    /// `0` when the request exceeds the frame cap.
+    pub pad_bytes: usize,
+    /// Whether the current budget covers the request.
+    pub feasible: bool,
+    /// Bytes short when infeasible due to budget.
+    pub shortfall: Option<usize>,
+}
+
 /// A one-directional session. Use two sessions (A→B and B→A) per pair,
 /// each with its own pad and ledger.
 pub struct Session {
@@ -443,11 +510,23 @@ impl Session {
         self.pad_source.as_ref().map(|s| s.offset())
     }
 
+    /// Bytes still available for sequential consumption, if this is an OTP
+    /// session.
+    ///
+    /// **Snapshot:** invalidated by any seal/open on this session. Checking
+    /// this and then sending is check-then-send; the `OtpError::Exhausted`
+    /// error from `seal` is the contract.
     pub fn pad_remaining(&self) -> Option<usize> {
         self.pad_source.as_ref().map(|s| s.remaining())
     }
 
     /// Whether the pad cannot cover even one maximum-size frame.
+    ///
+    /// **A convenience, not a gate.** Branching on this before sending is a
+    /// check-then-send TOCTOU: the budget can change between the check and
+    /// the seal. `seal`'s `OtpError::Exhausted { needed, remaining }` error
+    /// is the authoritative signal, and arrives exactly when the caller must
+    /// decide what to do. Do not build schedulers on this predicate.
     pub fn is_exhausted(&self) -> bool {
         self.pad_source
             .as_ref()
@@ -456,10 +535,60 @@ impl Session {
     }
 
     /// Guaranteed number of maximum-size frames the pad can still send.
+    ///
+    /// Snapshot semantics as [`Session::pad_remaining`].
     pub fn remaining_frames(&self) -> Option<usize> {
         self.pad_source
             .as_ref()
             .map(|s| s.remaining() / OTP_MAX_PLAINTEXT)
+    }
+
+    /// A consistent point-in-time budget for this session's pad, read in a
+    /// single pass. `None` for AEAD-only sessions (no pad, no budget).
+    ///
+    /// The numbers are facts about **your** send budget for this direction.
+    /// See [`Budget`] for the peer-budget inference rule and for why there
+    /// are no timestamps.
+    pub fn budget(&self) -> Option<Budget> {
+        let s = self.pad_source.as_ref()?;
+        Some(Budget {
+            pad_id: s.id(),
+            direction: s.direction(),
+            total_len: s.total_len(),
+            high_water: s.high_water(),
+            remaining_bytes: s.remaining(),
+            remaining_frames: s.remaining() / OTP_MAX_PLAINTEXT,
+            max_frame_bytes: OTP_MAX_PLAINTEXT,
+            claimed_ranges: s.ledger_ranges().len(),
+            counter_mode: s.counter_mode(),
+            counter_value: s.counter_value(),
+        })
+    }
+
+    /// Advisory cost of one seal of `requested` bytes: which bucket it lands
+    /// in and whether the current budget covers it. `None` for AEAD-only
+    /// sessions.
+    ///
+    /// **Non-binding:** nothing is reserved; `seal` is the authority. When
+    /// `feasible` is false due to budget, `shortfall` says by how much, and
+    /// the subsequent `seal` will fail with
+    /// `OtpError::Exhausted { needed, remaining }` carrying the same numbers
+    /// at the moment of failure.
+    pub fn quote(&self, requested: usize) -> Option<Quote> {
+        let remaining = self.pad_source.as_ref()?.remaining();
+        let bucket = bucket_len(requested);
+        let (pad_bytes, feasible, shortfall) = match bucket {
+            // Over the frame cap: infeasible regardless of budget.
+            None => (0, false, None),
+            Some(b) if b <= remaining => (b, true, None),
+            Some(b) => (b, false, Some(b - remaining)),
+        };
+        Some(Quote {
+            requested,
+            pad_bytes,
+            feasible,
+            shortfall,
+        })
     }
 
     pub fn ledger_ranges(&self) -> Option<&[Range]> {
@@ -731,7 +860,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::file_counter_path;
+    use crate::ledger::{file_counter_path, CounterMode};
     use crate::pad::Direction;
     use std::env;
     use std::fs;
@@ -1005,6 +1134,81 @@ mod tests {
         // diverges too. Cross-session *rejection* on the receiver is covered
         // by session_binding_mismatch_is_rejected.
         assert_ne!(&frame1[34..], &frame2[34..]);
+    }
+
+    #[test]
+    fn budget_and_quote_agree_by_exactly_one_frame() {
+        let mut tx = Session::otp(
+            Pad::from_bytes(vec![0x5A; OTP_MAX_PLAINTEXT], [0x11; 16], Direction::AtoB),
+            test_ledger("budget"),
+            &KEY,
+        )
+        .unwrap();
+
+        let before = tx.budget().unwrap();
+        assert_eq!(before.remaining_bytes, OTP_MAX_PLAINTEXT);
+        assert_eq!(before.remaining_frames, 1);
+        assert_eq!(before.max_frame_bytes, OTP_MAX_PLAINTEXT);
+        assert_eq!(before.high_water, 0);
+        assert_eq!(before.claimed_ranges, 0);
+        assert_eq!(before.counter_mode, CounterMode::FileBacked);
+
+        let q = tx.quote(64).unwrap();
+        assert!(q.feasible);
+        assert_eq!(q.pad_bytes, 64);
+        let q_max = tx.quote(OTP_MAX_PLAINTEXT).unwrap();
+        assert!(q_max.feasible);
+        assert_eq!(q_max.pad_bytes, OTP_MAX_PLAINTEXT);
+        // Over the frame cap: infeasible for a reason no budget can fix.
+        let q_over = tx.quote(OTP_MAX_PLAINTEXT + 1).unwrap();
+        assert!(!q_over.feasible);
+        assert_eq!(q_over.pad_bytes, 0);
+        assert_eq!(q_over.shortfall, None);
+
+        // One maximum-size seal consumes exactly the budget the quote named.
+        tx.seal(1, &vec![0u8; OTP_MAX_PLAINTEXT]).unwrap();
+        let after = tx.budget().unwrap();
+        assert_eq!(after.remaining_bytes, 0);
+        assert_eq!(after.remaining_frames, 0);
+        assert_eq!(after.high_water, OTP_MAX_PLAINTEXT);
+        assert_eq!(after.claimed_ranges, 1);
+
+        let q = tx.quote(64).unwrap();
+        assert!(!q.feasible);
+        assert_eq!(q.shortfall, Some(64));
+    }
+
+    #[test]
+    fn quote_is_advisory_and_matches_the_exhaustion_error() {
+        // The quote is a forecast; the seal error is the contract. When the
+        // forecast says "short by S", the error says the same thing at the
+        // moment of failure.
+        let mut tx = Session::otp(
+            Pad::from_bytes(vec![0u8; 4], [0x11; 16], Direction::AtoB),
+            test_ledger("quote_err"),
+            &KEY,
+        )
+        .unwrap();
+
+        let q = tx.quote(64).unwrap();
+        assert!(!q.feasible);
+        assert_eq!(q.shortfall, Some(60));
+
+        match tx.seal(1, b"12345") {
+            Err(OtpError::Exhausted { needed, remaining }) => {
+                assert_eq!(needed, 64);
+                assert_eq!(remaining, 4);
+                assert_eq!(needed - remaining, q.shortfall.unwrap());
+            }
+            other => panic!("expected exhaustion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aead_only_sessions_have_no_budget_or_quote() {
+        let tx = Session::aead_only(&KEY).unwrap();
+        assert!(tx.budget().is_none());
+        assert!(tx.quote(64).is_none());
     }
 
     #[test]

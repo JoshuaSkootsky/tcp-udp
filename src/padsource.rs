@@ -106,6 +106,12 @@ impl PadSource {
         self.ledger.counter_value()
     }
 
+    /// How the ledger's counter is backed — the rollback guarantee this
+    /// deployment actually has. Surface this; do not assume it.
+    pub fn counter_mode(&self) -> crate::ledger::CounterMode {
+        self.ledger.counter_mode()
+    }
+
     /// Whether `[offset, offset+len)` was already durably retired.
     ///
     /// Cheap (in-memory range scan) and public so the receiver can reject a

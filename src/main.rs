@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("kem.sk has the wrong length".into());
     }
     let secret_key = SecretKey::from_bytes(secret_bytes);
+    let auth_secret = demo::load_auth_secret(&dir)?;
 
     // Load both pads and check them against the signed commitments before
     // accepting any traffic.
@@ -100,6 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             &kem,
                             &secret_key,
                             &params,
+                            &auth_secret,
                             &request,
                             demo::now(),
                             DEFAULT_MAX_CLOCK_SKEW,
@@ -113,15 +115,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     eprintln!("no pads left for a second handshake");
                                     continue;
                                 };
-                                recv_session = Some(Session::otp(
+                                recv_session = Some(Session::otp_with_session(
                                     pad_ab,
                                     ledger_ab,
                                     keys.a_to_b(),
+                                    keys.session_id(),
                                 )?);
-                                send_session = Some(Session::otp(
+                                send_session = Some(Session::otp_with_session(
                                     pad_ba,
                                     ledger_ba,
                                     keys.b_to_a(),
+                                    keys.session_id(),
                                 )?);
                                 peer = Some(addr);
                                 let wire = Packet::new(RESPONSE_PACKET_ID, response.serialize());

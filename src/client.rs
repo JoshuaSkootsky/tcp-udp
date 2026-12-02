@@ -45,10 +45,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("client started; peer {SERVER_ADDR}");
 
     let kem = ClassicMcEliece6960119f;
+    let auth_secret = demo::load_auth_secret(&dir)?;
     let (request, pending) = initiate(
         &kem,
         bundle.kem_public_key(),
         &params,
+        &auth_secret,
         demo::now(),
         &mut rand::rngs::OsRng,
     )?;
@@ -76,8 +78,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("handshake confirmed");
 
     // From here on, failures are protocol errors, not configuration errors.
-    let mut send = Session::otp(pad_ab, ledger_ab, keys.a_to_b())?;
-    let mut recv = Session::otp(pad_ba, ledger_ba, keys.b_to_a())?;
+    let mut send = Session::otp_with_session(pad_ab, ledger_ab, keys.a_to_b(), keys.session_id())?;
+    let mut recv = Session::otp_with_session(pad_ba, ledger_ba, keys.b_to_a(), keys.session_id())?;
     let mut seq = 0u64;
 
     loop {

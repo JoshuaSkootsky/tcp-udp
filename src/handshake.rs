@@ -29,6 +29,23 @@
 //! actual authentication check. A wrong or forged request never yields usable
 //! keys on the initiator.
 //!
+//! # The provisioned auth secret
+//!
+//! Both peers hold a 32-byte auth secret, distributed out of band alongside
+//! the pads — a separate file, never a slice of pad material. The session
+//! master key is KMAC256 keyed by that secret and absorbing the KEM shared
+//! secret plus the transcript. Consequently a KEM break alone is not forgery
+//! (the attacker still lacks the auth secret), and auth-secret compromise
+//! alone is not forgery (the attacker still lacks the session secret). The
+//! KEM here provides liveness, freshness, and session binding; it is
+//! insufficient alone for authenticity, and it is never a confidentiality
+//! mechanism. The AEAD keys are not forward-secret against auth-secret
+//! compromise — acceptable, because confidentiality never depended on them.
+//!
+//! The derivation also yields a public `session_id`; callers must place it
+//! in the AEAD associated data of every frame so frames are bound to exactly
+//! one handshake.
+//!
 //! # What this does not provide
 //!
 //! * **Forward secrecy against static-key compromise.** Classic McEliece
@@ -60,7 +77,10 @@ use rand::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::kem::{ciphertext_len, Ciphertext, Kem, KemError, PublicKey, SecretKey, SharedSecret};
+use crate::kem::{
+    ciphertext_len, Ciphertext, Kem, KemError, PublicKey, SecretKey, SharedSecret,
+    SHARED_SECRET_LEN,
+};
 use crate::kmac::kmac256;
 use crate::otp::Profile;
 use crate::PACKET_HEADER_LEN;
@@ -93,6 +113,9 @@ const TRANSCRIPT_DOMAIN: &[u8] = b"tcp-udp handshake transcript v1";
 const MASTER_CUSTOM: &[u8] = b"tcp-udp session master v1";
 const CONFIRM_CUSTOM: &[u8] = b"tcp-udp key confirmation v1";
 const DIRECTION_CUSTOM: &[u8] = b"tcp-udp direction key v1";
+const SESSION_ID_CUSTOM: &[u8] = b"tcp-udp session id v1";
+/// Session identifier length in bytes.
+pub const SESSION_ID_LEN: usize = 16;
 
 /// Errors returned by the handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,24 +257,57 @@ fn key_from_kmac(bytes: Vec<u8>) -> Zeroizing<[u8; 32]> {
 
 /// Derives the direction keys and the confirmation tag from the KEM secret
 /// and the full transcript.
-fn derive_session(shared: &SharedSecret, transcript: &[u8]) -> (SessionKeys, [u8; TAG_LEN]) {
-    let master = Zeroizing::new(kmac256(shared.as_bytes(), transcript, 32, MASTER_CUSTOM));
+/// Derives the session keys, session id, and confirmation tag.
+///
+/// The master key is KMAC256 keyed by the **provisioned auth secret** (a
+/// 32-byte secret distributed out-of-band alongside the pads, never a pad
+/// slice) absorbing the KEM shared secret and the transcript. Neither input
+/// alone yields the master: a KEM break is not forgery by itself, and auth
+/// secret compromise is not forgery by itself.
+fn derive_session(
+    shared: &SharedSecret,
+    transcript: &[u8],
+    auth_secret: &[u8; 32],
+) -> (SessionKeys, [u8; TAG_LEN]) {
+    let mut input = Vec::with_capacity(SHARED_SECRET_LEN + transcript.len());
+    input.extend_from_slice(shared.as_bytes());
+    input.extend_from_slice(transcript);
+    let master = Zeroizing::new(kmac256(auth_secret, &input, 32, MASTER_CUSTOM));
 
     let a_to_b = key_from_kmac(kmac256(&master, b"a->b", 32, DIRECTION_CUSTOM));
     let b_to_a = key_from_kmac(kmac256(&master, b"b->a", 32, DIRECTION_CUSTOM));
+
+    let mut session_id = [0u8; SESSION_ID_LEN];
+    session_id.copy_from_slice(&kmac256(
+        &master,
+        transcript,
+        SESSION_ID_LEN,
+        SESSION_ID_CUSTOM,
+    ));
 
     let tag_bytes = kmac256(&master, transcript, TAG_LEN, CONFIRM_CUSTOM);
     let mut tag = [0u8; TAG_LEN];
     tag.copy_from_slice(&tag_bytes);
 
-    (SessionKeys { a_to_b, b_to_a }, tag)
+    (
+        SessionKeys {
+            session_id,
+            a_to_b,
+            b_to_a,
+        },
+        tag,
+    )
 }
 
 /// Session keys established by a handshake.
 ///
 /// The two directions are derived independently from the same master key.
-/// They are zeroized on drop and never printed.
+/// They are zeroized on drop and never printed. `session_id` is a public
+/// binding value: it is not a secret, and callers must put it into the AEAD
+/// associated data (see `Session::otp_with_session`) so every frame is bound
+/// to this handshake.
 pub struct SessionKeys {
+    session_id: [u8; SESSION_ID_LEN],
     a_to_b: Zeroizing<[u8; 32]>,
     b_to_a: Zeroizing<[u8; 32]>,
 }
@@ -266,11 +322,18 @@ impl SessionKeys {
     pub fn b_to_a(&self) -> &[u8; 32] {
         &self.b_to_a
     }
+
+    /// Identifier binding both directions to this handshake. Put it in the
+    /// AEAD associated data of every frame.
+    pub fn session_id(&self) -> &[u8; SESSION_ID_LEN] {
+        &self.session_id
+    }
 }
 
 impl fmt::Debug for SessionKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionKeys")
+            .field("session_id", &hex::encode(self.session_id))
             .field("a_to_b", &"-- redacted --")
             .field("b_to_a", &"-- redacted --")
             .finish()
@@ -548,6 +611,7 @@ impl Default for ReplayCache {
 pub struct PendingSession {
     request: SessionRequest,
     shared: SharedSecret,
+    auth_secret: Zeroizing<[u8; 32]>,
     public_key_fingerprint: [u8; 32],
 }
 
@@ -576,7 +640,7 @@ impl PendingSession {
             &self.public_key_fingerprint,
             &response.server_nonce,
         );
-        let (keys, expected) = derive_session(&self.shared, &t);
+        let (keys, expected) = derive_session(&self.shared, &t, &self.auth_secret);
         if expected
             .as_slice()
             .ct_eq(response.confirm_tag.as_slice())
@@ -599,10 +663,15 @@ impl fmt::Debug for PendingSession {
 }
 
 /// Initiator: encapsulates to the pinned responder key and builds the request.
+///
+/// `auth_secret` is the 32-byte provisioning secret shared out of band
+/// alongside the pads. It keys the KMAC that combines the KEM secret with
+/// the transcript, so a KEM break alone cannot forge a session key.
 pub fn initiate<K: Kem, R: RngCore + CryptoRng>(
     kem: &K,
     responder_public_key: &PublicKey,
     params: &HandshakeParams,
+    auth_secret: &[u8; 32],
     timestamp: u64,
     rng: &mut R,
 ) -> Result<(SessionRequest, PendingSession), HandshakeError> {
@@ -637,6 +706,7 @@ pub fn initiate<K: Kem, R: RngCore + CryptoRng>(
         PendingSession {
             request,
             shared,
+            auth_secret: Zeroizing::new(*auth_secret),
             public_key_fingerprint: params.public_key_fingerprint,
         },
     ))
@@ -652,6 +722,7 @@ pub fn respond<K: Kem, R: RngCore + CryptoRng>(
     kem: &K,
     responder_secret_key: &SecretKey,
     params: &HandshakeParams,
+    auth_secret: &[u8; 32],
     request: &SessionRequest,
     now: u64,
     max_skew: u64,
@@ -700,7 +771,7 @@ pub fn respond<K: Kem, R: RngCore + CryptoRng>(
     rng.fill_bytes(&mut server_nonce);
 
     let t = transcript(request, &params.public_key_fingerprint, &server_nonce);
-    let (keys, confirm_tag) = derive_session(&shared, &t);
+    let (keys, confirm_tag) = derive_session(&shared, &t, auth_secret);
 
     let response = SessionResponse {
         version: VERSION,
@@ -725,6 +796,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     const SKEW: u64 = DEFAULT_MAX_CLOCK_SKEW;
+    const AUTH: [u8; 32] = [0xA5; 32];
 
     fn rng(seed: u8) -> ChaCha20Rng {
         ChaCha20Rng::from_seed([seed; 32])
@@ -749,7 +821,7 @@ mod tests {
     fn aead_only_handshake_round_trip() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(1);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let wire = request.serialize().unwrap();
         let parsed = SessionRequest::deserialize(&wire).unwrap();
         assert_eq!(parsed, request);
@@ -757,7 +829,7 @@ mod tests {
         let mut rr = rng(2);
         let mut cache = ReplayCache::default();
         let (response, server_keys) = respond(
-            &kem, &secret, &params, &parsed, NOW, SKEW, &mut cache, &mut rr,
+            &kem, &secret, &params, &AUTH, &parsed, NOW, SKEW, &mut cache, &mut rr,
         )
         .unwrap();
 
@@ -767,6 +839,7 @@ mod tests {
 
         assert_eq!(client_keys.a_to_b(), server_keys.a_to_b());
         assert_eq!(client_keys.b_to_a(), server_keys.b_to_a());
+        assert_eq!(client_keys.session_id(), server_keys.session_id());
         assert_ne!(client_keys.a_to_b(), client_keys.b_to_a());
     }
 
@@ -774,13 +847,13 @@ mod tests {
     fn otp_handshake_round_trip_and_feeds_sessions() {
         let (kem, public, secret, params) = setup(Profile::OtpRequired);
         let mut ir = rng(3);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let request = SessionRequest::deserialize(&request.serialize().unwrap()).unwrap();
 
         let mut rr = rng(4);
         let mut cache = ReplayCache::default();
         let (response, server_keys) = respond(
-            &kem, &secret, &params, &request, NOW, SKEW, &mut cache, &mut rr,
+            &kem, &secret, &params, &AUTH, &request, NOW, SKEW, &mut cache, &mut rr,
         )
         .unwrap();
         let client_keys = pending.finish(&response).unwrap();
@@ -842,12 +915,12 @@ mod tests {
     fn aead_only_keys_feed_sessions() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(5);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let request = SessionRequest::deserialize(&request.serialize().unwrap()).unwrap();
         let mut rr = rng(6);
         let mut cache = ReplayCache::default();
         let (response, server_keys) = respond(
-            &kem, &secret, &params, &request, NOW, SKEW, &mut cache, &mut rr,
+            &kem, &secret, &params, &AUTH, &request, NOW, SKEW, &mut cache, &mut rr,
         )
         .unwrap();
         let client_keys = pending.finish(&response).unwrap();
@@ -864,11 +937,12 @@ mod tests {
         let mut cache = ReplayCache::default();
 
         let mut ir = rng(7);
-        let (r1, p1) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (r1, p1) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let (resp1, k1) = respond(
             &kem,
             &secret,
             &params,
+            &AUTH,
             &r1,
             NOW,
             SKEW,
@@ -878,11 +952,12 @@ mod tests {
         .unwrap();
         let c1 = p1.finish(&resp1).unwrap();
 
-        let (r2, p2) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (r2, p2) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let (resp2, k2) = respond(
             &kem,
             &secret,
             &params,
+            &AUTH,
             &r2,
             NOW,
             SKEW,
@@ -894,14 +969,61 @@ mod tests {
 
         assert_ne!(k1.a_to_b(), k2.a_to_b());
         assert_ne!(c1.a_to_b(), c2.a_to_b());
+        assert_ne!(k1.session_id(), k2.session_id());
         assert_eq!(c1.a_to_b(), k1.a_to_b());
+    }
+
+    #[test]
+    fn auth_secret_is_mixed_into_the_master() {
+        let (kem, public, secret, params) = setup(Profile::AeadOnly);
+        let mut cache = ReplayCache::default();
+
+        // Matching secrets confirm and agree on the session id.
+        let (r1, p1) = initiate(&kem, &public, &params, &AUTH, NOW, &mut rng(30)).unwrap();
+        let (resp1, k1) = respond(
+            &kem,
+            &secret,
+            &params,
+            &AUTH,
+            &r1,
+            NOW,
+            SKEW,
+            &mut cache,
+            &mut rng(31),
+        )
+        .unwrap();
+        let c1 = p1.finish(&resp1).unwrap();
+        assert_eq!(c1.session_id(), k1.session_id());
+
+        // A responder holding a different auth secret derives different keys,
+        // so the confirmation tag cannot match: a KEM secret alone is not
+        // enough to forge a session.
+        let (r2, p2) = initiate(&kem, &public, &params, &AUTH, NOW, &mut rng(32)).unwrap();
+        let (resp2, k2) = respond(
+            &kem,
+            &secret,
+            &params,
+            &[0x99; 32],
+            &r2,
+            NOW,
+            SKEW,
+            &mut cache,
+            &mut rng(33),
+        )
+        .unwrap();
+        assert!(matches!(
+            p2.finish(&resp2),
+            Err(HandshakeError::ConfirmationFailed)
+        ));
+        assert_ne!(k1.a_to_b(), k2.a_to_b());
+        assert_ne!(k1.session_id(), k2.session_id());
     }
 
     #[test]
     fn tampered_ciphertext_fails_confirmation() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(11);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
 
         let mut bytes = request.serialize().unwrap();
         // The ciphertext is the trailing 32 bytes for the test KEM.
@@ -914,6 +1036,7 @@ mod tests {
             &kem,
             &secret,
             &params,
+            &AUTH,
             &tampered,
             NOW,
             SKEW,
@@ -933,12 +1056,13 @@ mod tests {
     fn wrong_response_nonce_is_rejected() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(13);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let mut cache = ReplayCache::default();
         let (mut response, _) = respond(
             &kem,
             &secret,
             &params,
+            &AUTH,
             &request,
             NOW,
             SKEW,
@@ -957,13 +1081,14 @@ mod tests {
     fn stale_request_is_rejected() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(15);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let mut cache = ReplayCache::default();
         assert!(matches!(
             respond(
                 &kem,
                 &secret,
                 &params,
+                &AUTH,
                 &request,
                 NOW + SKEW + 1,
                 SKEW,
@@ -978,12 +1103,13 @@ mod tests {
     fn replayed_request_is_rejected() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(17);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let mut cache = ReplayCache::default();
         respond(
             &kem,
             &secret,
             &params,
+            &AUTH,
             &request,
             NOW,
             SKEW,
@@ -996,6 +1122,7 @@ mod tests {
                 &kem,
                 &secret,
                 &params,
+                &AUTH,
                 &request,
                 NOW,
                 SKEW,
@@ -1010,7 +1137,7 @@ mod tests {
     fn pad_swap_is_rejected() {
         let (kem, public, secret, params) = setup(Profile::OtpRequired);
         let mut ir = rng(20);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
 
         let swapped = HandshakeParams {
             pad_a: params.pad_b,
@@ -1023,6 +1150,7 @@ mod tests {
                 &kem,
                 &secret,
                 &swapped,
+                &AUTH,
                 &request,
                 NOW,
                 SKEW,
@@ -1037,7 +1165,7 @@ mod tests {
     fn profile_downgrade_is_rejected() {
         let (kem, public, secret, params) = setup(Profile::OtpRequired);
         let mut ir = rng(22);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let aead = HandshakeParams {
             profile: Profile::AeadOnly,
             pad_a: [0u8; 16],
@@ -1050,6 +1178,7 @@ mod tests {
                 &kem,
                 &secret,
                 &aead,
+                &AUTH,
                 &request,
                 NOW,
                 SKEW,
@@ -1065,7 +1194,7 @@ mod tests {
         let (kem, public, _, mut params) = setup(Profile::AeadOnly);
         params.public_key_fingerprint[0] ^= 0x01;
         assert!(matches!(
-            initiate(&kem, &public, &params, NOW, &mut rng(24)),
+            initiate(&kem, &public, &params, &AUTH, NOW, &mut rng(24)),
             Err(HandshakeError::ParamsMismatch(_))
         ));
     }
@@ -1087,7 +1216,7 @@ mod tests {
         // Build a request with the deterministic test KEM, then pin the bytes.
         let (kem, public, _, params) = setup(Profile::AeadOnly);
         let mut ir = rng(0);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let bytes = request.serialize().unwrap();
 
         assert_eq!(bytes[0], VERSION);
@@ -1145,7 +1274,7 @@ mod tests {
         // Truncated and trailing bytes.
         let (kem, public, _, params) = setup(Profile::AeadOnly);
         let mut ir = rng(25);
-        let (request, _) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, _) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let bytes = request.serialize().unwrap();
         assert!(SessionRequest::deserialize(&bytes[..bytes.len() - 1]).is_none());
         let mut long = bytes.clone();
@@ -1190,12 +1319,13 @@ mod tests {
     fn transcripts_and_keys_are_domain_separated() {
         let (kem, public, secret, params) = setup(Profile::AeadOnly);
         let mut ir = rng(26);
-        let (request, pending) = initiate(&kem, &public, &params, NOW, &mut ir).unwrap();
+        let (request, pending) = initiate(&kem, &public, &params, &AUTH, NOW, &mut ir).unwrap();
         let mut cache = ReplayCache::default();
         let (response, keys) = respond(
             &kem,
             &secret,
             &params,
+            &AUTH,
             &request,
             NOW,
             SKEW,

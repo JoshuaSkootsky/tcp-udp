@@ -94,6 +94,18 @@ pub fn load_pad(
     Ok((pad, meta))
 }
 
+/// Loads the 32-byte provisioned auth secret. Fails closed if it is missing
+/// or not exactly 32 bytes: without it the handshake cannot derive keys.
+pub fn load_auth_secret(dir: &Path) -> Result<[u8; 32], Box<dyn Error>> {
+    let bytes = fs::read(dir.join("auth.secret"))?;
+    if bytes.len() != 32 {
+        return Err(io_error("auth.secret must be exactly 32 bytes"));
+    }
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&bytes);
+    Ok(secret)
+}
+
 /// Per-role ledger path. Server and client must not share ledger files: each
 /// side independently records what it has burned in each direction.
 pub fn ledger_path(dir: &Path, role: &str, direction: Direction) -> PathBuf {

@@ -87,7 +87,13 @@ pub struct Pad {
 
 impl Pad {
     /// Wraps already-generated pad material.
-    pub fn from_bytes(bytes: Vec<u8>, id: PadId, direction: Direction) -> Self {
+    ///
+    /// Crate-private: outside the crate, pads come only from
+    /// [`crate::padfile::parse`] or [`crate::padfile::create`], both of which
+    /// verify the file's commitment. This keeps pad bytes from being minted
+    /// from arbitrary buffers and fed into anything else (the KEM, the
+    /// manifest, a log line).
+    pub(crate) fn from_bytes(bytes: Vec<u8>, id: PadId, direction: Direction) -> Self {
         Self {
             bytes,
             cursor: 0,
@@ -102,10 +108,10 @@ impl Pad {
     /// Crate-private so every external consumption goes through
     /// [`crate::padsource::PadSource`] and its durable claim.
     pub(crate) fn take(&mut self, n: usize) -> Result<Vec<u8>, PadError> {
-        let end = self.cursor.checked_add(n).ok_or(PadError::Exhausted {
-            needed: n,
-            left: 0,
-        })?;
+        let end = self
+            .cursor
+            .checked_add(n)
+            .ok_or(PadError::Exhausted { needed: n, left: 0 })?;
         if end > self.bytes.len() {
             return Err(PadError::Exhausted {
                 needed: n,
@@ -128,10 +134,9 @@ impl Pad {
     /// Crate-private so every external consumption goes through
     /// [`crate::padsource::PadSource`] and its durable claim.
     pub(crate) fn take_at(&mut self, offset: usize, n: usize) -> Result<Vec<u8>, PadError> {
-        let end = offset.checked_add(n).ok_or(PadError::Exhausted {
-            needed: n,
-            left: 0,
-        })?;
+        let end = offset
+            .checked_add(n)
+            .ok_or(PadError::Exhausted { needed: n, left: 0 })?;
         if end > self.bytes.len() {
             return Err(PadError::Exhausted {
                 needed: n,
@@ -303,10 +308,7 @@ mod tests {
     #[test]
     fn take_at_rejects_past_end() {
         let mut p = make_pad(8);
-        assert!(matches!(
-            p.take_at(6, 4),
-            Err(PadError::Exhausted { .. })
-        ));
+        assert!(matches!(p.take_at(6, 4), Err(PadError::Exhausted { .. })));
     }
 
     #[test]

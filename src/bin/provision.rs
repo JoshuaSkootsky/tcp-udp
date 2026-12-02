@@ -45,7 +45,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     tcp_udp::write_atomic_sync(&dir.join("kem.pk"), public.as_bytes())?;
     tcp_udp::write_atomic_sync(&dir.join("kem.sk"), secret.as_bytes())?;
 
-    // 2. Two independent pads, one per direction.
+    // 2. Two independent pads, one per direction, badged with the bundle
+    //    generation they belong to.
+    let epoch = demo::now();
     let mut ab_id = [0u8; 16];
     let mut ba_id = [0u8; 16];
     rng.fill_bytes(&mut ab_id);
@@ -56,17 +58,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (_, ab_file, ab_commitment) = padfile::create(ab_id, Direction::AtoB, pad_size, &mut rng);
-    let (_, ba_file, ba_commitment) = padfile::create(ba_id, Direction::BtoA, pad_size, &mut rng);
+    let (_, ab_file, ab_commitment) =
+        padfile::create(ab_id, Direction::AtoB, pad_size, epoch, &mut rng);
+    let (_, ba_file, ba_commitment) =
+        padfile::create(ba_id, Direction::BtoA, pad_size, epoch, &mut rng);
     tcp_udp::write_atomic_sync(&dir.join("pad_ab.otp"), &ab_file)?;
     tcp_udp::write_atomic_sync(&dir.join("pad_ba.otp"), &ba_file)?;
 
-    // 3. Sign the manifest with the long-lived anchor.
-    let epoch = demo::now();
+    // 3. The provisioned auth secret: a 32-byte secret shared out of band
+    //    alongside the pads, never a slice of pad material. The handshake
+    //    mixes it with the KEM secret, so a KEM break alone is not forgery.
+    let mut auth_secret = [0u8; 32];
+    rng.fill_bytes(&mut auth_secret);
+    tcp_udp::write_atomic_sync(&dir.join("auth.secret"), &auth_secret)?;
+
+    // 4. Sign the manifest with the long-lived anchor.
     let spec = BundleSpec {
         profile: Profile::OtpRequired,
         kem_algorithm: ClassicMcEliece6960119f::ALGORITHM_ID,
-        kem_public_key: public.as_bytes().to_vec(),
+        kem_public_key: public,
         pad_ab: PadRef {
             id: ab_id,
             direction: Direction::AtoB,

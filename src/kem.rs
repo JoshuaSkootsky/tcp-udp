@@ -22,6 +22,18 @@
 //! of study. The 194-byte ciphertext fits one datagram; the ~1 MiB public key
 //! lives in the out-of-band signed bundle, not on the wire.
 //!
+//! Standing (late 2026): Classic McEliece is specified in ISO/IEC
+//! 18033-2:2006/Amd 2:2026, is no longer under NIST consideration (NIST IR
+//! 8545 selected HQC instead, while noting McEliece's fit for
+//! provision-once/encapsulate-many shapes like this one), and 2026 preprints
+//! report conditional structural key-recovery estimates far below its
+//! targeted category — contested, not demonstrated. BSI advised against new
+//! deployments on 29 September 2026. None of that degrades this project's
+//! confidentiality (the KEM never touches pad bytes); it is why the backend
+//! sits behind this trait, why the handshake mixes in a provisioned auth
+//! secret, and why the README carries an explicit migration trigger. Read
+//! the README's "KEM status" section before relying on this backend.
+//!
 //! This module is only the primitive. It deliberately does *not* define the
 //! handshake transcript: the caller combines the KEM secret with the
 //! transcript through KMAC256 (see the handshake module), so a KEM that
@@ -143,7 +155,12 @@ impl std::error::Error for KemError {}
 pub struct PublicKey(Vec<u8>);
 
 impl PublicKey {
-    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+    /// Crate-private: outside the crate a KEM public key comes only from
+    /// [`crate::bundle::VerifiedBundle::kem_public_key`] (signature-checked)
+    /// or from [`Kem::generate`]. Raw-byte construction would let any
+    /// buffer — including pad material — be used as an encapsulation target,
+    /// which is the transit this module forbids.
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
 
@@ -280,6 +297,13 @@ impl fmt::Debug for SharedSecret {
 }
 
 /// A code-based key-encapsulation mechanism.
+///
+/// Contract: a `Kem` here provides **liveness, freshness, and session
+/// binding** for peers who already share pads out of band. It is
+/// *insufficient alone for authenticity* — that is why the handshake mixes
+/// the KEM secret with a provisioned auth secret and a transcript, and why
+/// the responder confirms with a MAC. And it is never a confidentiality
+/// mechanism: pad material must not transit it in either direction.
 ///
 /// Implementations are chosen statically; there is no `dyn Kem` because
 /// key generation and encapsulation take a generic CSPRNG.

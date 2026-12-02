@@ -429,11 +429,16 @@ fn validate_profile_pads(
 }
 
 /// Everything needed to sign a bundle.
+///
+/// `kem_public_key` is a [`PublicKey`], not raw bytes: outside the crate a
+/// `PublicKey` can only come from [`crate::kem::Kem::generate`] or from a
+/// verified bundle, so no arbitrary buffer — pad material in particular —
+/// can be placed in the manifest and shipped inside the signed artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleSpec {
     pub profile: Profile,
     pub kem_algorithm: u16,
-    pub kem_public_key: Vec<u8>,
+    pub kem_public_key: PublicKey,
     pub pad_ab: PadRef,
     pub pad_ba: PadRef,
     pub epoch: u64,
@@ -456,14 +461,14 @@ impl BundleSpec {
 }
 
 fn encode_manifest(spec: &BundleSpec) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        MANIFEST_PREFIX_LEN + spec.kem_public_key.len() + 2 * PAD_REF_LEN + MANIFEST_TAIL_LEN,
-    );
+    let pk = spec.kem_public_key.as_bytes();
+    let mut out =
+        Vec::with_capacity(MANIFEST_PREFIX_LEN + pk.len() + 2 * PAD_REF_LEN + MANIFEST_TAIL_LEN);
     out.push(MANIFEST_VERSION);
     out.push(spec.profile.as_u8());
     out.extend_from_slice(&spec.kem_algorithm.to_be_bytes());
-    out.extend_from_slice(&(spec.kem_public_key.len() as u32).to_be_bytes());
-    out.extend_from_slice(&spec.kem_public_key);
+    out.extend_from_slice(&(pk.len() as u32).to_be_bytes());
+    out.extend_from_slice(pk);
     encode_pad_ref(&mut out, &spec.pad_ab);
     encode_pad_ref(&mut out, &spec.pad_ba);
     out.extend_from_slice(&spec.epoch.to_be_bytes());
@@ -557,11 +562,20 @@ impl VerifiedBundle {
     }
 
     /// Checks one parsed pad file against its signed commitment.
+    /// Checks one parsed pad file against its signed commitment, including
+    /// the bundle generation: a pad provisioned for epoch N is refused
+    /// against a bundle for epoch M, so pad pairs cannot be carried between
+    /// bundles.
     pub fn check_pad_meta(&self, meta: &PadMeta) -> Result<(), BundleError> {
         if self.profile == Profile::AeadOnly {
             return Err(BundleError::BadPad(
                 "AEAD-only bundles have no pad commitments",
             ));
+        }
+        if meta.epoch != self.epoch {
+            return Err(BundleError::PadMismatch {
+                direction: meta.direction,
+            });
         }
         let reference = match meta.direction {
             Direction::AtoB => &self.pad_ab,
@@ -757,7 +771,7 @@ mod tests {
             let vk_bytes = SlhDsaShake128f::verifying_key_to_bytes(&vk);
             let kem = crate::kem::InsecureTestKem;
             let (kem_public, kem_secret) = crate::kem::Kem::generate(&kem, &mut OsRng).unwrap();
-            let spec = otp_spec_with_public_key(kem_public.as_bytes().to_vec());
+            let spec = otp_spec_with_public_key(kem_public);
             let otp_bundle = sign::<SlhDsaShake128f>(&sk, &spec).unwrap();
             Fixture {
                 vk_bytes,
@@ -772,10 +786,10 @@ mod tests {
     }
 
     fn otp_spec() -> BundleSpec {
-        otp_spec_with_public_key(vec![0x42; 32])
+        otp_spec_with_public_key(PublicKey::from_bytes(vec![0x42; 32]))
     }
 
-    fn otp_spec_with_public_key(kem_public_key: Vec<u8>) -> BundleSpec {
+    fn otp_spec_with_public_key(kem_public_key: PublicKey) -> BundleSpec {
         BundleSpec {
             profile: Profile::OtpRequired,
             kem_algorithm: ALG_INSECURE_TEST,
@@ -803,8 +817,26 @@ mod tests {
             direction,
             total_len,
             created_at: 123,
+            epoch: EPOCH,
             commitment,
         }
+    }
+
+    #[test]
+    fn pad_from_another_bundle_generation_is_refused() {
+        let bundle = verify(&fixture().otp_bundle, &anchor(), EPOCH, 0).unwrap();
+        let mut ab = meta(AB_ID, Direction::AtoB, 4096, [0x11; 32]);
+        ab.epoch = EPOCH + 1;
+        assert!(matches!(
+            bundle.check_pad_meta(&ab),
+            Err(BundleError::PadMismatch {
+                direction: Direction::AtoB
+            })
+        ));
+        // The correctly-badged pad still passes.
+        bundle
+            .check_pad_meta(&meta(AB_ID, Direction::AtoB, 4096, [0x11; 32]))
+            .unwrap();
     }
 
     #[test]
@@ -859,6 +891,7 @@ mod tests {
         use crate::pad::Pad;
 
         const NOW: u64 = 1_800_000_000;
+        const AUTH: [u8; 32] = [0x5A; 32];
 
         let fixture = fixture();
         let kem = InsecureTestKem;
@@ -867,12 +900,13 @@ mod tests {
         let mut rng = OsRng;
 
         let (request, pending) =
-            initiate(&kem, bundle.kem_public_key(), &params, NOW, &mut rng).unwrap();
+            initiate(&kem, bundle.kem_public_key(), &params, &AUTH, NOW, &mut rng).unwrap();
         let mut cache = ReplayCache::default();
         let (response, server_keys) = respond(
             &kem,
             &fixture.kem_secret,
             &params,
+            &AUTH,
             &request,
             NOW,
             DEFAULT_MAX_CLOCK_SKEW,
@@ -881,6 +915,7 @@ mod tests {
         )
         .unwrap();
         let client_keys = pending.finish(&response).unwrap();
+        assert_eq!(client_keys.session_id(), server_keys.session_id());
 
         let ledger = |tag: &str, direction| {
             Ledger::new_insecure_file_counter(
@@ -894,16 +929,18 @@ mod tests {
             .unwrap()
         };
 
-        let mut tx = Session::otp(
+        let mut tx = Session::otp_with_session(
             Pad::from_bytes(vec![0x33; 4096], AB_ID, Direction::AtoB),
             ledger("tx", Direction::AtoB),
             client_keys.a_to_b(),
+            client_keys.session_id(),
         )
         .unwrap();
-        let mut rx = Session::otp(
+        let mut rx = Session::otp_with_session(
             Pad::from_bytes(vec![0x33; 4096], AB_ID, Direction::AtoB),
             ledger("rx", Direction::AtoB),
             server_keys.a_to_b(),
+            server_keys.session_id(),
         )
         .unwrap();
 
@@ -916,7 +953,9 @@ mod tests {
         let bytes = &fixture().otp_bundle;
         let anchor = anchor();
         let verified = verify(bytes, &anchor, EPOCH, 0).unwrap();
-        let spec = otp_spec_with_public_key(verified.kem_public_key().as_bytes().to_vec());
+        let spec = otp_spec_with_public_key(PublicKey::from_bytes(
+            verified.kem_public_key().as_bytes().to_vec(),
+        ));
         let manifest = encode_manifest(&spec);
 
         assert_eq!(&bytes[..4], MAGIC);
@@ -1041,7 +1080,7 @@ mod tests {
         assert!(spec.validate().is_err());
 
         let mut spec = otp_spec();
-        spec.kem_public_key.pop();
+        spec.kem_public_key = PublicKey::from_bytes(vec![0x42; 31]);
         assert!(matches!(
             spec.validate(),
             Err(BundleError::BadPublicKeyLength { .. })

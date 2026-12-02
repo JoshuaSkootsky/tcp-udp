@@ -38,13 +38,17 @@ write(
     b"\x00\x01" + bytes([1, 12, 16]) + bytes(12) + bytes([0x11]) * (3 + 16),
 )
 
-# Pad file: header fields committed with SHA-256 over the body.
+# Pad file: header fields committed with SHA-256 over a domain separator,
+# the epoch, id, direction, length, creation time, and body (format v2).
 pad_id = bytes(range(16))
 direction = 0
 body = bytes([0x5A]) * 16
 created_at = 1_234_567_890
+epoch = 7
 preimage = (
-    pad_id
+    b"tcp-udp padfile commitment v2"
+    + epoch.to_bytes(8, "big")
+    + pad_id
     + bytes([direction])
     + struct.pack(">Q", len(body))
     + struct.pack(">Q", created_at)
@@ -54,11 +58,12 @@ commitment = hashlib.sha256(preimage).digest()
 write(
     "padfile",
     b"OTP1"
-    + bytes([1])
+    + bytes([2])
     + pad_id
     + bytes([direction])
     + struct.pack(">Q", len(body))
     + struct.pack(">Q", created_at)
+    + struct.pack(">Q", epoch)
     + commitment
     + body,
 )

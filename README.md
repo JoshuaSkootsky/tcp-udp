@@ -300,18 +300,56 @@ These are the reasons the project is not deployable yet, in priority order:
    avoid reuse. Operators need a recovery procedure that retires the pad pair
    and issues a new signed bundle.
 
-#### Exhaustion and expiry
+#### Exhaustion, budget visibility, and the pad model
 
 * Exhaustion is a protocol event, checked before any claim or consumption.
-  `OtpError::Exhausted { needed, remaining }` tells the caller to re-provision.
-  Because plaintext is bucketed, a request consumes the smallest bucket
-  (64/256/1024 bytes) that fits, so the budget is data-independent but not
-  exact.
+  `OtpError::Exhausted { needed, remaining }` tells the caller to re-provision
+  — the error carries both numbers, so a caller can print "needed 240 bytes,
+  96 remain" instead of a bare variant. Because plaintext is bucketed, a
+  request consumes the smallest bucket (64/256/1024 bytes) that fits, so the
+  budget is data-independent but not exact.
+* The budget is queryable **before** failure, not only at it:
+  `Session::budget()` returns a consistent single-read snapshot (remaining
+  bytes and frames, high-water, claimed-range count, counter mode and value),
+  and `Session::quote(len)` returns the advisory cost of one seal — which
+  bucket, whether the budget covers it, and the shortfall if not. Both are
+  snapshots, not reservations: any `seal`/`open` invalidates them, and
+  `is_exhausted()` is a convenience, never a gate — branching on it before
+  sending is a check-then-send TOCTOU. The error is the contract.
+* **Send is fact; receive is inference, labelled as such.** `budget()`
+  reports *your* send budget for that direction as fact. What you can receive
+  is the peer's budget, which you cannot observe; since both peers hold the
+  same pad files, a caller may report `total_len - high_water` of its
+  receive-direction pad as an **upper bound** on the peer's remaining budget —
+  the peer may have burned more that never arrived — and any display must say
+  "expected", not "remaining".
+* **Counts, not rates — a frozen-format decision.** The ledger records a
+  monotonic claim sequence and no wall-clock timestamps, so budget reporting
+  presents counts ("58 frames sendable"), never rates or forecasts. A rate
+  extrapolated from a clock an attacker can restore alongside the ledger is
+  false comfort, and adding timestamps after the format freeze would be a
+  compatibility break. Decided now, deliberately, in the safe direction.
 * Fail closed at zero; never top up an existing pad. Re-provisioning means new
   pad ids, a new bundle, and a higher epoch.
 * Bundle expiry is enforced when the bundle is loaded. A long-running responder
   that loads once does not re-check expiry per handshake; it must re-verify or
   enforce its own deadline.
+
+#### The pad model, in six sentences
+
+Pads are per-direction and non-interchangeable: the A→B and B→A pads are
+independent random strings, and a pad accepted for one direction cannot be
+used for the other — the commitment binds the direction. A pad is a byte
+string consumed exactly once, in offset order, by the sender; the receiver
+retires the same offsets as frames arrive. The high-water mark is monotone:
+it records the furthest offset durably consumed and never moves backwards.
+Ranges are retired, never un-retired — a claimed range cannot be handed out
+again by anyone, including after a crash or a restart. The ledger is
+authoritative over the pad files: on load, a session burns to the ledger's
+high-water mark regardless of what a fresh-looking pad would allow. And the
+counter is a floor: the ledger may be ahead of it, never behind it — a state
+where the ledger trails the counter is a rollback (or an interrupted claim)
+and fails closed.
 
 ### Other limitations
 
@@ -473,6 +511,20 @@ The order reflects failure cost and reversibility, not novelty:
    format freeze and the conformance suite, and deciding it with less
    information than those provide would be deciding it badly.
 
+### Explicitly not built, so nobody re-litigates it later
+
+* **Reservation / two-phase send.** `quote` is advisory; `seal` is the
+  authority. Reservations buy nothing for a single-process caller and add a
+  new failure mode (a claimed-but-unused budget that must expire).
+* **A long-lived serve daemon.** One exchange, then exit: keeps crash and
+  rollback reasoning local instead of spreading it across a supervisor.
+* **A pad shell.** An interactive prompt burns pads at typing speed and
+  destroys the economics; the CLI verbs are `status`, `quote`, and `verify`,
+  built on `Session::budget` / `Session::quote`, which now exist.
+* **Backend flags in the CLI.** The KEM is chosen by the signed bundle, not
+  by a command-line switch — a flag would let an operator silently select
+  an unverified backend.
+
 ### KEM status (late 2026)
 
 This is the paragraph a reviewer will check first, so it is written to be
@@ -606,6 +658,33 @@ file permissions. The source-address check in the demo is not authentication.
 | `epoch` | Rollback floor, advanced on every accepted bundle |
 | `server_*.ledger` / `client_*.ledger` | Burned ranges, one file per role/direction |
 | `*.ledger.counter` | Demo-only file counter paired with each ledger |
+
+## Pad file format
+
+Exactly as the parser reads it (all integers big-endian; header is 78 bytes):
+
+```text
+[4]         magic "OTP1"
+[1]         format version (2)  -- parser-checked; version-1 files are refused
+[16]        pad_id
+[1]         direction (0=AtoB, 1=BtoA)
+[8]         total_len
+[8]         created_at (unix seconds)
+[8]         epoch (bundle generation this pad belongs to)
+[32]        commitment
+[total_len] body
+```
+
+The commitment is `SHA-256("tcp-udp padfile commitment v2" || epoch ||
+pad_id || direction || total_len || created_at || body)`, recomputed on
+parse **from the file's own fields** — never from separately-trusted data.
+Direction is bound so a pad cannot be replayed as the opposite direction's
+pad (that would be a two-time pad); epoch is bound so a pad pair cannot be
+carried into a different signed bundle. The bundle verifier additionally
+checks the file's epoch against the manifest's *signed* epoch. The format
+version is a field the parser rejects on mismatch, not a name in a
+filename; as of the first published KAT this layout is frozen (see the
+roadmap).
 
 ## Bundle file format
 
@@ -769,6 +848,11 @@ nightly fuzz run, are roadmap item 2.
   into every frame's AEAD associated data **and nonce derivation**, so
   frames cannot be replayed across handshakes and two sessions sharing a
   key (a caller error) still get disjoint GCM nonce spaces. Not a secret.
+* **Budget / quote.** `Session::budget()` is a single-read snapshot of the
+  pad budget; `Session::quote(len)` is the advisory cost of one send. Both
+  are views, not reservations: the `OtpError::Exhausted` error is the
+  contract. Send budget is fact; receive headroom is an upper-bound
+  inference from the shared pad files, and must be labelled as such.
 * **Epoch / rollback floor.** A monotonic number in the bundle, signed; each
   peer persists the highest epoch it has accepted and refuses older bundles.
   The pad-file commitment also binds the epoch, so pads cannot travel between

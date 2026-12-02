@@ -9,6 +9,12 @@
 //! * the KEM algorithm id,
 //! * a monotonic `epoch`, and an optional expiry time.
 //!
+//! It never carries pad bytes or anything derived from them: the commitments
+//! are the only pad-related content. The pads travel out of band, and the
+//! KEM in the handshake never transports or wraps them (see the `kem` module
+//! docs). That separation is what keeps a KEM break from becoming a
+//! confidentiality break.
+//!
 //! The whole manifest is signed with SLH-DSA (FIPS 205). Verification happens
 //! **before** the manifest is parsed, using the verifying key pinned by the
 //! caller. A bundle that fails the signature check is never interpreted.

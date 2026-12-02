@@ -11,6 +11,55 @@ Packet = [id: u16 BE][payload]
 MAX_DATAGRAM_SIZE = 1200
 ```
 
+## The problem this solves
+
+Every mainstream confidential channel — TLS with AES-GCM, QUIC, anything
+built on a KEM — gives you *computational* confidentiality: your traffic is
+secret unless someone breaks the algorithm, or records it today and breaks
+it tomorrow ("harvest now, decrypt later"). For almost all traffic that is
+the right trade. For a small volume of messages that must stay secret for
+decades — emergency coordination, negotiating a replacement channel after
+you suspect your cryptography, material whose disclosure outlives the
+algorithms protecting it — you may want confidentiality that does not rest
+on any computational assumption at all.
+
+The one-time pad gives exactly that. If the key material is truly random,
+used once, and kept secret, the ciphertext says nothing about the plaintext
+— now, and after any future cryptanalytic or quantum advance. Nobody ships
+OTP channels because of the math; the obstacle is the **operating
+discipline**:
+
+* key material must be distributed out of band, and both sides must account
+  for every byte consumed;
+* reusing one range is catastrophic and silent: an observer who obtains two
+  frames under the same pad bytes gets `C1 xor C2 = P1 xor P2`, which is
+  immediate and crib-draggable;
+* a crash, a storage rollback, or a forged frame must never cause reuse.
+
+This project is that discipline, packaged: a metered pad budget behind a
+durable, counter-gated burn ledger; AEAD verification **before** any pad is
+touched, so forgeries burn nothing; a post-quantum trust root that pins the
+peer and commits to the pads **without ever transporting them**; and one
+small datagram format. It is for a low-volume, high-assurance channel
+between two peers who can exchange pad files out of band. It is not a bulk
+transport, not a TCP replacement, and one frame carries at most 1024 bytes
+of plaintext — a deliberate cap that bounds a frame's pad cost and keeps a
+datagram unfragmented.
+
+## The idea in one line
+
+SLH-DSA-SHAKE-128s signs a bundle (FIPS 205) that commits to out-of-band
+pads and pins the responder's Classic McEliece key -> a two-datagram
+handshake encapsulates to that key, with the KEM beside the pads and never
+carrying them -> each frame is XORed with one-time pad material and sealed
+with AES-256-GCM -> the pad ledger decides whether the pad stays one-time.
+
+**The load-bearing fact: the KEM does not carry the pads.** It authenticates
+parties who already have them. If pads were derived from, or shipped under,
+the KEM secret, every "a KEM break costs integrity, not confidentiality"
+claim in this document would be false, and the design would collapse to
+ordinary KEM-then-AEAD with extra steps. See "Pad provenance" below.
+
 ## Status
 
 This is a research/demo baseline, not a deployable OTP system yet. The
@@ -26,10 +75,14 @@ confidentiality loss.
 ## What this is
 
 * **OTP profile (default).** Plaintext is bucketed to 64/256/1024 bytes, XORed
-  with pad material, then sealed with AES-256-GCM. The pad is the
-  information-theoretic confidentiality layer; the AEAD provides
-  computational integrity. The AEAD tag is verified **before** the pad is
-  claimed or consumed, so a forged frame burns zero pad.
+  with pad material, then sealed with AES-256-GCM. This is a true one-time
+  pad, not a stream cipher keyed with one-time material: every plaintext byte
+  is XORed with pre-shared random bytes that are used exactly once, and the
+  ledger is what makes "exactly once" true. The bucket tail is zero-padded
+  and masked too, so the wire reveals the bucket, never the exact length.
+  The pad is the information-theoretic confidentiality layer; the AEAD
+  provides computational integrity. The AEAD tag is verified **before** the
+  pad is claimed or consumed, so a forged frame burns zero pad.
 * **AEAD-only profile.** Same framing and handshake without a pad. This is a
   convenience mode, not information-theoretically secure.
 * **Code-based KEM only.** Session keys come from Classic McEliece
@@ -42,12 +95,14 @@ confidentiality loss.
 
 ## Pad provenance: the condition behind the security claim
 
-**The pads are generated locally from the OS CSPRNG (or the health-tested
-`EntropySource` via `paddgen`), delivered out of band, and never derived from
-or transported under the KEM key.** For each pad, the signed bundle carries
-only an id, direction, length, and SHA-256 commitment; the handshake binds
-those ids but moves no pad bytes. That
-independence is the entire reason a KEM compromise costs integrity and
+**Does the KEM carry the pads, or merely authenticate parties who already
+have them? It never carries them.** The pads are generated locally from the
+OS CSPRNG (or the health-tested `EntropySource` via `paddgen`), delivered
+out of band, and never derived from or transported under the KEM key. For
+each pad, the signed bundle carries only an id, direction, length, and
+SHA-256 commitment; the handshake binds those ids but moves no pad bytes;
+session keys encrypt the already-XORed frame and never touch pad material.
+That independence is the entire reason a KEM compromise costs integrity and
 availability rather than confidentiality: an attacker who recovers the KEM
 shared secret can decrypt the AEAD layer and forge frames, but the result is
 still pad-XORed plaintext, and the pad is not in the KEM transcript.
@@ -362,6 +417,128 @@ self-consistency tests for SLH-DSA, and ledger tests for rollback, deletion,
 interrupted claims, counter failure, pad/direction swaps, and empty/overflowing
 ranges. Official ACVP vectors for SLH-DSA and the KEM, plus a seeded corpus and
 nightly fuzz run, are roadmap item 2.
+
+## Glossary
+
+### Cryptographic primitives
+
+* **KEM — Key Encapsulation Mechanism.** A public-key operation whose only job
+  is to give two parties a shared secret: one side holds a keypair, the other
+  takes the public key and produces `(ciphertext, shared_secret)`; the
+  keypair holder decapsulates the ciphertext and recovers the same secret.
+  A KEM does not encrypt your data — its output must feed a symmetric
+  cipher. The distinction that matters here: is the KEM a *transport for the
+  pads*, or a *handshake beside them*? In this project it is strictly the
+  latter, which is why a KEM break costs integrity and availability rather
+  than confidentiality.
+* **Classic McEliece.** The KEM actually shipping here
+  (`mceliece6960119f`). Code-based: security rests on decoding random binary
+  Goppa codes, an assumption with four decades of study and no lattice
+  structure. Its ~1 MiB public key lives in the out-of-band bundle; its
+  194-byte ciphertext fits one datagram. ISO-standardized in 2026, but under
+  active BSI deployment caution (see the PQC status section).
+* **ML-KEM.** FIPS 203, the standardized *lattice* KEM (formerly
+  CRYSTALS-Kyber), and the mainstream PQC choice. **Not used here.** It would
+  appear only in a planned hybrid (roadmap item 3), and only on the
+  integrity/availability path — the confidentiality path deliberately avoids
+  lattice assumptions.
+* **HQC — Hamming Quasi-Cyclic.** A second *code-based* KEM, selected in 2025
+  as NIST's backup to ML-KEM in case lattices fall. The intended future second
+  backend here; blocked on the FIPS 207 draft, and its ~4.5 KB ciphertext
+  would need datagram reassembly.
+* **SLH-DSA — Stateless Hash-Based Digital Signature Algorithm.** FIPS 205.
+  Hash-based signatures whose security rests on hash functions, not number
+  theory, so they are believed quantum-resistant. "Stateless" is the point:
+  unlike XMSS/LMS, signing does not advance secret state you could lose or
+  reuse. The trade is size and speed — kilobyte signatures, slow signing,
+  fast verification, which suits a rarely-signed, often-verified trust root.
+* **SHAKE-128s.** A *parameter set* of SLH-DSA, not a separate algorithm.
+  SHAKE is the extendable-output SHA-3 family; 128 is the security target;
+  `s` means small signatures at slow signing speed (`f` is fast signing with
+  bigger signatures). This project signs bundles with SHAKE-128s and keeps
+  SHAKE-128f for fast tests.
+* **X25519.** Classical (non-post-quantum) Diffie–Hellman on Curve25519.
+  "Hybrid key agreement" means running X25519 *and* a PQC KEM and combining
+  both outputs, so an attacker must break both. The standard hedge when a PQC
+  primitive is newer than its track record.
+* **FIPS 203 / 205 / 207.** US federal standards: 203 = ML-KEM, 205 = SLH-DSA
+  (final), 207 = the HQC standard (draft pending). Cited here as the
+  catalog entries for each algorithm's status.
+* **PQC — Post-Quantum Cryptography.** Crypto designed to resist quantum
+  computers. Shor's algorithm breaks RSA and elliptic curves; Grover's merely
+  halves symmetric strength, which is why AES-256 needs no replacement, only
+  256-bit keys.
+* **AEAD — Authenticated Encryption with Associated Data.** Encryption that
+  also authenticates, and can bind unencrypted context (headers, ids,
+  sequence numbers) into the tag so it cannot be tampered with. AES-256-GCM
+  here. The associated-data field is where peer/session binding *belongs* —
+  which is why source-address filtering is the wrong mechanism for it.
+* **KAT / ACVP.** Known Answer Test: fixed input, fixed expected output, so
+  you can prove an implementation matches the standard rather than merely
+  agreeing with itself. Official KATs are published through ACVP, NIST's
+  machine-readable validation protocol.
+
+### This project's terms
+
+* **OTP — One-Time Pad.** Used here in the strict sense: plaintext bytes are
+  XORed with pre-shared random bytes consumed exactly once. The guarantee is
+  information-theoretic, conditioned entirely on never reusing a byte —
+  which is why the ledger, not the cipher, is the load-bearing component.
+  This is *not* a stream cipher keyed with one-time key material; that would
+  be computational, not information-theoretic, and the threat model would
+  have to say so.
+* **Pad.** The pre-shared random key material, one file per direction
+  (A→B and B→A), delivered out of band. Never derived from or shipped under
+  the KEM.
+* **Pad file / commitment.** The `OTP1` on-disk format: header plus body,
+  with a SHA-256 commitment over id, direction, length, creation time, and
+  body. The signed bundle carries the commitment only — never the body.
+* **Bundle.** The SLH-DSA-signed manifest: responder KEM public key, both pad
+  commitments, epoch, expiry. The trust root both peers load once, out of
+  band.
+* **Ledger / high-water mark.** The durable record of burned pad ranges. The
+  high-water mark is the furthest offset durably consumed; resuming "from the
+  high-water mark" means starting there rather than at zero, so spent
+  material is never replayed.
+* **PadSource.** The only public path to pad bytes: it owns a pad plus its
+  ledger, and durably claims a range before handing anything out.
+* **Bucketing.** Plaintext is padded up to 64/256/1024 bytes before XOR, so
+  the wire reveals the bucket, not the exact length, and one frame's pad cost
+  is bounded and predictable.
+* **Epoch / rollback floor.** A monotonic number in the bundle, signed; each
+  peer persists the highest epoch it has accepted and refuses older bundles.
+
+### Testing and infrastructure
+
+* **DoS — Denial of Service.** Here mostly "an attacker who cannot read your
+  traffic can still force you to burn pad or refuse handshakes"; the design
+  goal is that DoS costs availability, never confidentiality.
+* **ASan / Miri.** Memory-correctness nets: AddressSanitizer (compiler
+  instrumentation) and Miri (the Rust interpreter that detects undefined
+  behavior). Necessary but not sufficient for crypto, where the interesting
+  leaks are usually timing, not memory.
+* **Constant-time / secret-dependent branching.** Code whose runtime and
+  memory access pattern do not depend on secret data, so timing cannot leak
+  it. Secret comparisons here go through `subtle`'s constant-time equality.
+* **Zeroization.** Wiping secrets from memory after use (`zeroize`), so they
+  do not linger in freed pages, swap, or crash dumps. Pad bytes are zeroized
+  as they are consumed; keys are zeroized on drop.
+* **Nightly.** Rust's unstable toolchain channel. `cargo-fuzz` needs it for
+  sanitizer instrumentation, which is why "the fuzz target builds on stable"
+  and "the fuzzer runs in CI" are different claims.
+* **CI — Continuous Integration.** The GitHub Actions workflows: stable tests
+  and clippy, a Miri job, and a nightly fuzz job with a seeded corpus.
+* **NAT rebinding.** A peer reappearing from a new address or port mid-flow
+  because a NAT box rewrote it — the reason address-based peer filtering is
+  fragile and cryptographic binding is required instead.
+* **TPM — Trusted Platform Module.** A chip that can hold keys and run a
+  monotonic counter that software cannot roll back. The production fix for
+  ledger rollback; the file-backed counter here is the explicitly insecure
+  stand-in.
+* **Fuzz corpus.** Seed inputs the fuzzer mutates from. Seeded with
+  structurally valid messages for every decoder (`fuzz/seeds/generate.py`),
+  so the fuzzer starts at field boundaries instead of rediscovering magic
+  bytes.
 
 ## License
 

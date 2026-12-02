@@ -1,5 +1,18 @@
 //! Key-encapsulation mechanisms for the session handshake.
 //!
+//! # What this KEM is for — and what it must never do
+//!
+//! A KEM only establishes a shared secret between two parties; it does not
+//! encrypt data. Here it sits **beside** the pads, never in front of them:
+//! pads are generated locally, delivered out of band, and the signed bundle
+//! commits to them by hash (see the bundle module). No code path may derive
+//! pad bytes from, or transport pad bytes under, a KEM-derived key. That
+//! constraint is what makes the README's blast-radius table true: a KEM break
+//! then costs integrity and availability, not pad-protected confidentiality.
+//! If a future change makes the KEM carry pads, the threat model must be
+//! rewritten with it — this would silently convert an information-theoretic
+//! layer into an ordinary KEM-then-AEAD channel.
+//!
 //! # Why a code-based KEM
 //!
 //! The session key that keys the AEAD (and scopes the pad accounting) is

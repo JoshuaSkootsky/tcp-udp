@@ -219,7 +219,7 @@ from any integrity failure is a fresh signed bundle and a fresh pad pair.
 | Malleability (bit-flip, header steering) | **Defended** — the GCM tag covers ciphertext and every header field | `forged_frame_burns_zero_pad`, `tampered_header_fails_auth`, `tampered_offset_fails_auth`, `flipped_ciphertext_byte_fails_authentication` |
 | Replay of a valid frame | **Defended** three-deep: spent-range fast path, 64-entry window, ledger overlap | `replay_is_rejected_and_burns_nothing`, `replay_window_rejects_frames_older_than_the_window` |
 | Reordering | **Bounded** — accepted within 64 frames of the highest seen; further delay rejected; total ordering deliberately not provided | `reordered_frames_are_accepted_within_the_window` |
-| Rewind (ledger / snapshot restore) | Crash-safe **now**; **not defended** against an attacker with write access until the D1 floor lands — the file-backed counter fallback is documented insecure | `rollback_to_an_older_ledger_is_refused`, `interrupted_claim_with_counter_ahead_is_refused`, `deleted_ledger_with_an_advanced_counter_is_refused` |
+| Rewind (ledger / snapshot restore) | **Defended within a trust domain** — a third verdict category, named honestly: a rollback the counter can see (pad restored, counter live) is refused; a **coordinated** rollback of pad *and* counter together is indistinguishable from a legitimate earlier state and **no local mechanism can detect it**. That is the boundary of what a file-backed floor can claim, and it is why the counter must live outside the pad's restore domain — different volume, excluded from the pad's backup job, or hardware — and why the TPM floor is the upgrade path. Today's demo keeps pads, ledgers, and counters in one directory: **partial rollback only, from day one**, stated rather than discovered | `rollback_to_an_older_ledger_is_refused`, `interrupted_claim_with_counter_ahead_is_refused`, `deleted_ledger_with_an_advanced_counter_is_refused` |
 | Length leakage | **Bounded** — buckets (64/256/1024) hide the exact length; coarse size and direction remain | `buckets_hide_plaintext_length` |
 | Supply exhaustion | **Defended** — fail-closed before any claim; budget and quote visible in advance | `exhaustion_refuses_before_touching_the_ledger`, `budget_and_quote_agree_by_exactly_one_frame` |
 | Concurrent double-claim | **Unrepresentable** — `PadSource` is `Send` but not `Sync`, so threads must serialize through a lock; a lock is provably sufficient | `concurrent_claims_land_exactly_at_capacity` |
@@ -593,6 +593,18 @@ The order reflects failure cost and reversibility, not novelty:
      startup so an operator always knows which guarantee they have.
      Leaving this implicit would mean users do not know which mode they are
      in; making it mandatory would kill the deployment story.
+   * **1c — the floor has a stated ceiling: partial rollback only, unless
+     the counter lives outside the pad's restore domain.** A file-backed
+     floor detects a rollback of the *pad* while the counter stays live; a
+     **coordinated** rollback of pad and counter together is
+     indistinguishable from a legitimate earlier state, and no local
+     mechanism can detect it. D1's stale-snapshot test must therefore be
+     written for the case it can prove, and the deployment requirement that
+     follows is operational, not cryptographic: the counter must not be
+     restorable from the same snapshot as the pad — separate volume,
+     excluded from the pad's backup job, or hardware. The defense table
+     carries this as "defended within a trust domain," the third verdict
+     category.
 2. **Doc surgery.** Done: the security-category claim is removed from the
    argument position (provenance only), the 2^99–2^742 estimate spread
    replaces it, algorithmic and implementation risk are separated, and the
@@ -763,8 +775,9 @@ Other primitives:
   March 2025, standard pending.
 * **SLH-DSA** is final (FIPS 205). The `slh-dsa` crate is active but
   unaudited; treat that as dependency risk, not a reason to skip
-  verification. SHAKE-128s is the demo/anchor set; SHAKE-128f exists for
-  fast tests.
+  verification. SHAKE-256s is the anchor set — composite security is the
+  minimum across components, and a Cat 1 signature would have governed the
+  whole suite; SHAKE-128f remains for fast tests.
 
 ### Advisory context (December 2026)
 
@@ -791,16 +804,31 @@ Two facts to hold apart when reading coverage of it:
 * **Secure and non-conformant are different claims, and we state which one
   we are.** This system is **not CNSA 2.0-conformant**: CNSA 2.0 permits
   ML-KEM-1024 and ML-DSA-87 as general-purpose algorithms, and a code-based
-  KEM with hash-based signatures sits outside that list while sitting inside
-  the security argument. Even the signature is SHAKE-128s (Category 1), not
-  the Category-5 parameters CNSA 2.0 mandates. The security argument for the
-  chosen primitives — and the BSI caution against the KEM — is the "KEM
-  status" section above, and the migration path if conformance becomes a
-  requirement is deliberately cheap: the manifest carries the KEM and
-  signature algorithm ids as parser-checked fields, both backends sit behind
-  their traits, and the conformance suite (roadmap item 6) is what proves a
-  swap is a configuration change. What must never happen is a compliance
-  review reading silence as an oversight.
+  KEM with hash-based signatures sits outside that list. **Composite
+  security is the minimum across components**, and the signature was the
+  binding constraint — a Cat 1 signature (SHAKE-128s) silently governed the
+  whole suite, so the anchor now signs with **SHAKE-256s (Category 5)**.
+  The component levels are:
+
+  | Component | Level |
+  | --- | --- |
+  | KEM (Classic McEliece `mceliece6960119f`) | Cat 5 (per round-4 submission table; contested estimates — see KEM status) |
+  | Anchor signature (SLH-DSA-SHAKE-256s) | Cat 5 |
+  | AEAD (AES-256-GCM) | ~Cat 5 symmetric |
+  | Pad XOR | information-theoretic |
+
+  So the composite suite is **Category 5 across the board**, and "outside
+  the list, inside the argument" is now literally true rather than
+  aspirationally true: the deviation from CNSA 2.0 is *which algorithms*,
+  not *what security level*. Hash-based signatures are where "go up a
+  category" costs bytes and nothing else — no structure to re-argue, no new
+  hardness assumption, no conformance question that gets worse — which is
+  why it was the first thing fixed. The migration path if conformance
+  becomes a requirement is deliberately cheap: the manifest carries the KEM
+  and signature algorithm ids as parser-checked fields, both backends sit
+  behind their traits, and the conformance suite (roadmap item 6) is what
+  proves a swap is a configuration change. What must never happen is a
+  compliance review reading silence as an oversight.
 
 **The one instruction that genuinely lands on us is pad transport.** The pad
 bytes are the confidentiality layer; a pad delivery recorded today over a
@@ -848,25 +876,36 @@ separate per-role ledger and counter files; in a real deployment the anchor
 key, KEM secret key, pads, and ledgers live on separate hosts with appropriate
 file permissions. The source-address check in the demo is not authentication.
 
-**The identity step is a verb, not an accessor.** Both binaries print an
-identity block at startup — a sixteen-character **verification code** in four
-groups (compare that by voice; a substituted bundle matches it by chance with
-probability 2^-64, and offline grinding for a matching malicious bundle costs
-2^64 hash evaluations), then the anchor fingerprint, KEM key fingerprint,
-both pad ids and commitments, the epoch, the algorithm suite with parameter
-sets, and the counter mode — and `provision` prints the same block once and
-**requires the operator to type the code back** before exiting successfully
-(skipped with a warning when not run on a terminal, for automation). The
-typed-back check is a forcing function, not an authentication: the real
-check is comparing the code with the peer and **refusing to send on any
-mismatch**, with the full block for exact comparison. The SLH-DSA signature
-makes the software refuse a tampered bundle, but a signature cannot tell you
-that you were handed the attacker's *legitimate* bundle in the first place;
-only comparison with the peer can. Pad exchange is where real OTP deployments
-get owned, and this print-compare-refuse flow is the mitigation. The
-counter-mode line is the roadmap's "emit your rollback guarantee at startup"
-policy made visible: the demo prints `file-backed (DEGRADED)` until the D1
-floor lands.
+**The identity step is a verb, not an accessor — and the ceremony rule is
+specific.** Both binaries print an identity block at startup — a
+sixteen-character **verification code** in four groups (a substituted bundle
+matches it by chance with probability 2^-64, and offline grinding for a
+matching malicious bundle costs 2^64 hash evaluations; the code's preimage
+includes the algorithm ids and expiry, so a suite downgrade cannot hide
+behind a stable code), then the verification state, the anchor fingerprint,
+KEM key fingerprint, both pad ids and commitments, the epoch, the algorithm
+suite with parameter sets, and the counter mode.
+
+`provision` requires the operator to **type the code shown on the *peer's*
+machine** — not this one. Transcribing the local screen verifies nothing but
+copying ability; the ceremony only does work when it forces the operator to
+look at the other side. On a mismatch, the typed code differs from the local
+code, which is exactly the substitution signal: refuse to send, re-provision
+both sides from a trusted source, compare again. Copy-paste defeats the
+ritual — read the peer's screen aloud. (When stdin is not a terminal the
+ceremony is skipped for automation, but the skip is *visible in the
+artifact*: `identity.state` records `unverified` until a human comparison
+succeeds, every startup prints `UNVERIFIED`, and the initiator warns loudly
+before the first frame — because a warning in a log line does not survive to
+the consumer, but a state field in the artifact does.)
+
+The SLH-DSA signature makes the software refuse a tampered bundle, but a
+signature cannot tell you that you were handed the attacker's *legitimate*
+bundle in the first place; only comparison with the peer can. Pad exchange
+is where real OTP deployments get owned, and this print-compare-refuse flow
+is the mitigation. The counter-mode line is the roadmap's "emit your
+rollback guarantee at startup" policy made visible: the demo prints
+`file-backed (DEGRADED)` until the D1 floor lands.
 
 `provision` writes:
 
@@ -1007,7 +1046,9 @@ nightly fuzz run, are roadmap item 2.
 * **SHAKE-128s.** A *parameter set* of SLH-DSA, not a separate algorithm.
   SHAKE is the extendable-output SHA-3 family; 128 is the security target;
   `s` means small signatures at slow signing speed (`f` is fast signing with
-  bigger signatures). This project signs bundles with SHAKE-128s and keeps
+  bigger signatures). This project signs bundles with SHAKE-256s — composite
+  security is the minimum across components, so the anchor carries the same
+  category as the KEM — and keeps
   SHAKE-128f for fast tests.
 * **X25519.** Classical (non-post-quantum) Diffie–Hellman on Curve25519.
   "Hybrid key agreement" means running X25519 *and* a PQC KEM and combining

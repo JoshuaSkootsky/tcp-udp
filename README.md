@@ -458,6 +458,24 @@ These are the reasons the project is not deployable yet, in priority order:
   extrapolated from a clock an attacker can restore alongside the ledger is
   false comfort, and adding timestamps after the format freeze would be a
   compatibility break. Decided now, deliberately, in the safe direction.
+  One deliberate wall-clock exception exists and is named as such: the
+  bundle's `expires_at` is a calendar date, because expiry is a statement
+  about *operator intent on a clock*, not about consumption — it is checked
+  against the wall clock at bundle load and never enters the ledger or any
+  budget arithmetic.
+* **What the pad budget is computed against — an asserted fact, with the
+  code location that proves it.** The pad is consumed **only by
+  application data frames**, each capped at `OTP_MAX_PLAINTEXT = 1024`
+  bytes (`bucket_len` returns `None` above the cap and `seal` refuses with
+  `TooLarge`; `oversized_plaintext_is_refused`). Nothing else touches the
+  budget: the bundle — including its 29,792-byte SLH-DSA signature — is a
+  provisioning artifact verified from disk at load and never enters the
+  frame path (`bundle::verify`), and the 194-byte handshake ciphertext
+  travels as a raw datagram, not through `Session::seal`. So the
+  exhaustion arithmetic, the quote, and the drill numbers are computed
+  against application messages of at most 1024 bytes, and no provisioning
+  artifact of any size can distort them: a signature-sized message is
+  structurally unsealable, not merely discouraged.
 * Fail closed at zero; never top up an existing pad. Re-provisioning means new
   pad ids, a new bundle, and a higher epoch.
 * **Topping up is an identity event, deliberately.** A new generation means
@@ -632,33 +650,43 @@ The order reflects failure cost and reversibility, not novelty:
 
    **Acceptance tests, specified before implementation:**
 
-   * **(a) Partial rollback, caught — against a real directory copy.**
-     Copy the artifact directory with real filesystem operations, consume
-     further, *restore the copy back over the live directory*, restart, and
-     assert the floor catches it, burn-forward-loud fires, and
-     `burned_by_counter_floor` is populated and read by the snapshot. The
-     rollback must be deeper than the advance window (zero frames, so any
-     depth qualifies — but the test must say that, or a future batching
-     change makes it pass by accident). No in-memory simulation: the bug
-     class lives in the copy-and-restore path.
-   * **(b) Coordinated rollback — asserts the *absence* of detection.**
-     Restore pad *and* counter together and assert the system **accepts**
-     the state. This test will look wrong to everyone who reads it later,
+   * **(a) Partial rollback, caught — with an explicit restore set.** Build a
+     real directory copy with filesystem operations, consume further, then
+     restore **the ledger and pad files only, holding the counter forward**
+     (the counter is on a different volume, or is explicitly preserved from
+     the live state). Restart and assert the floor catches it,
+     burn-forward-loud fires, and `burned_by_counter_floor` is populated
+     and read by the snapshot. The restore set must be stated file by
+     file, because "restore the directory" in the demo layout sweeps the
+     counter along and quietly turns this into test (b) wearing test (a)'s
+     name — it would be configured to expect a detection that cannot occur.
+     No in-memory simulation: the bug class lives in the
+     copy-and-restore path. With a zero-frame advance window there is no
+     "inside the lag" case at all, so the test is exactly this binary.
+   * **(b) Coordinated rollback — asserts the *absence* of detection, from
+     the same fixture.** Restore ledger, pad, **and counter** together and
+     assert the system **accepts** the state. Same fixture, different
+     restore set, opposite assertion — the pair only means anything
+     together. This test will look wrong to everyone who reads it later,
      which is why it carries a comment explaining that it pins the model's
      boundary, not a failure: the day someone changes the floor and this
      test fails, the model changed, and that must be loud rather than
      silent.
-   * **(c) Counter-write durability — the mechanism, one layer down.**
-     "Monotonic" is a claim about crash behavior, and the classic failure
-     is atomic rename without a directory fsync: the advance is lost while
-     the pad's consumption survived — the forbidden direction, ledger
-     behind the pad. The write path already fsyncs the parent directory
-     and propagates its failure (`directory_sync_failure_is_propagated`),
-     and the claim order already makes the forbidden direction unreachable
-     (consume happens only after claim and persist both succeed). D1 keeps
-     those assertions and adds the crash-point case: advance lands, ledger
-     write does not, restart — the mismatch is refused, and the floor is
-     never behind the pad.
+   * **(c) Counter-write durability — two failpoints, not one scenario.**
+     Inject at both write sites, because a single-scenario crash test can
+     pass on scheduling luck and prove nothing about the ordering
+     invariant. **"Advance lands, ledger write does not"** is the safe
+     direction: floor ahead of ledger, burn-forward on restart, remaining
+     drops, `burned_by_counter_floor` nonzero, warning once — assert those
+     observables. **"Ledger lands, advance does not"** is the forbidden
+     direction — ledger behind pad — and must be *unreachable*, not
+     merely unobserved: the counter write precedes the ledger write inside
+     `claim`, and a failed counter write returns before the ledger is
+     persisted, so the ledger can never record an advance the counter did
+     not durably make. The test's value is asserting that unreachability
+     (an attempted ledger-write-first ordering must fail loudly, e.g. by
+     construction or by a failpoint that cannot be scheduled), not
+     observing a burn.
 
    **Two semantics, written down so the implementation does not guess:**
 

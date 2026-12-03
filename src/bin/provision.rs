@@ -37,6 +37,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     if pad_size == 0 || pad_size > 64 * 1024 * 1024 {
         return Err("pad size must be between 1 byte and 64 MiB".into());
     }
+    // The anchor signing key never persists in the provisioned directory by
+    // default: possession of it mints future bundle generations, so leaving
+    // it beside the pads makes one exfiltration event yield both the
+    // confidentiality asset and the trust asset. Operators who want to keep
+    // it must name a path OUTSIDE the runtime directory.
+    let args: Vec<String> = std::env::args().collect();
+    let signing_key_path = match args
+        .iter()
+        .position(|a| a == "--keep-signing-key")
+        .map(|i| args.get(i + 1))
+    {
+        Some(Some(path)) => {
+            let path = std::path::PathBuf::from(path);
+            let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let canonical_path = path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .map(|p| p.join(path.file_name().unwrap_or_default()));
+            if let Some(resolved) = canonical_path {
+                if resolved.starts_with(&canonical_dir) {
+                    return Err(
+                        "--keep-signing-key must point outside the provisioned directory".into(),
+                    );
+                }
+            }
+            Some(path)
+        }
+        Some(None) => return Err("--keep-signing-key requires a path".into()),
+        None => None,
+    };
     fs::create_dir_all(&dir)?;
 
     // 1. Long-lived KEM keypair (Classic McEliece 6960119f).
@@ -97,10 +127,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("generating anchor keypair and signing bundle...");
     let (anchor_sk, anchor_vk) = SlhDsaShake256s::generate(&mut rng);
-    tcp_udp::write_atomic_sync(
-        &dir.join("anchor.sk"),
-        &SlhDsaShake256s::signing_key_to_bytes(&anchor_sk)[..],
-    )?;
+    // The signing key goes to the operator's chosen path (outside this
+    // directory) or nowhere: the runtime never reads it, and the durable
+    // identity of the anchor is its fingerprint, which both peers compare.
+    if let Some(path) = &signing_key_path {
+        tcp_udp::write_atomic_sync(path, &SlhDsaShake256s::signing_key_to_bytes(&anchor_sk)[..])?;
+        println!(
+            "  signing key written to {} (move it offline; it signs future generations)",
+            path.display()
+        );
+    } else {
+        println!("  signing key: NOT persisted (default). The anchor's fingerprint is the durable identity;");
+        println!(
+            "               pass --keep-signing-key <path-outside-this-dir> if you must retain it."
+        );
+    }
     tcp_udp::write_atomic_sync(
         &dir.join("anchor.vk"),
         &SlhDsaShake256s::verifying_key_to_bytes(&anchor_vk),

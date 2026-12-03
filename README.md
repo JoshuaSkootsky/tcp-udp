@@ -1027,7 +1027,7 @@ rollback guarantee at startup" policy made visible: the demo prints
 | File | Contents |
 | --- | --- |
 | `anchor.vk` | Pinned SLH-DSA verifying key |
-| `anchor.sk` | SLH-DSA signing key (provisioning only) |
+| `anchor.sk` | Not written by default. The signing seed must not persist beside the pads: pass `--keep-signing-key <path>` to retain it outside the runtime directory |
 | `auth.secret` | 32-byte provisioning secret mixed into every handshake |
 | `kem.pk` / `kem.sk` | Classic McEliece keypair |
 | `pad_ab.otp` / `pad_ba.otp` | Committed pad files, one per direction |

@@ -30,20 +30,24 @@
 //!
 //! # Parameter sets
 //!
-//! [`SlhDsaShake128s`] is the demo/anchor parameter set (small signature,
-//! slower signing). [`SlhDsaShake128f`] is provided for fast tests; the
-//! signature-scheme trait makes it trivial to add SHAKE-256s for
-//! long-lived anchors. On the reference machine (release, 1 KiB message):
+//! **Composite security is the minimum across components**, and the anchor
+//! signature is where "go up a category" costs bytes and nothing else — no
+//! structure to re-argue, no new hardness assumption, no conformance question
+//! that gets worse. [`SlhDsaShake256s`] is therefore the anchor set: it lifts
+//! the signature to Category 5, matching the KEM's mapping, so the composite
+//! suite is Cat 5 across the board instead of being silently governed by a
+//! Cat 1 signature. [`SlhDsaShake128f`] remains for fast tests. On the
+//! reference machine (release, 1 KiB message):
 //!
-//! | set | keygen | sign | verify | signature |
-//! | --- | --- | --- | --- | --- |
-//! | SHAKE-128s | 232 ms | 1.77 s | 1.70 ms | 7,856 B |
-//! | SHAKE-128f | 3.6 ms | 85 ms | 5.0 ms | 17,088 B |
+//! | set | keygen | sign | verify | signature | category |
+//! | --- | --- | --- | --- | --- | --- |
+//! | SHAKE-256s (anchor) | 222 ms | 2.61 s | 3.48 ms | 29,792 B | 5 |
+//! | SHAKE-128s | 232 ms | 1.77 s | 1.70 ms | 7,856 B | 1 |
+//! | SHAKE-128f (tests) | 3.6 ms | 85 ms | 5.0 ms | 17,088 B | 1 |
 //!
 //! Signing is a provisioning operation, not a data-path operation, so the
-//! SHAKE-128s cost buys a smaller artifact at the anchor. `slh-dsa` is not
-//! audited; treat that as a dependency risk, not a reason to skip
-//! verification.
+//! 256s cost is paid once per generation. `slh-dsa` is not audited; treat
+//! that as a dependency risk, not a reason to skip verification.
 
 use std::fmt;
 
@@ -78,6 +82,8 @@ const SIGNING_DOMAIN: &[u8] = b"tcp-udp signed bundle v1";
 pub const SIG_SLH_DSA_SHAKE128S: u16 = 0x0101;
 /// Local algorithm id for SLH-DSA-SHAKE-128f (fast/tests).
 pub const SIG_SLH_DSA_SHAKE128F: u16 = 0x0102;
+/// Local algorithm id for SLH-DSA-SHAKE-256s (anchor; Category 5).
+pub const SIG_SLH_DSA_SHAKE256S: u16 = 0x0103;
 
 /// Errors returned while creating or verifying a bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +290,15 @@ impl_slh_dsa!(
     SIG_SLH_DSA_SHAKE128F,
     "slh-dsa-shake-128f",
     16
+);
+// The anchor parameter set: Category 5, so the composite suite is not
+// governed by a Category 1 signature.
+impl_slh_dsa!(
+    SlhDsaShake256s,
+    slh_dsa::Shake256s,
+    SIG_SLH_DSA_SHAKE256S,
+    "slh-dsa-shake-256s",
+    32
 );
 
 /// A pinned SLH-DSA verifying key.
@@ -1145,9 +1160,25 @@ mod tests {
         }
     }
 
-    /// Real anchor parameter set. Ignored by default because signing with
-    /// SHAKE-128s takes ~3 minutes in debug; run with
-    /// `cargo test --release -- --ignored`.
+    /// The anchor KAT: the parameter set production actually signs with.
+    /// Ignored by default because SHAKE-256s signing is minutes in debug;
+    /// run with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore = "SLH-DSA SHAKE-256s is slow in debug; run in release"]
+    fn shake256s_anchor_sign_verify() {
+        let (sk, _) = SlhDsaShake256s::generate(&mut OsRng);
+        let vk_bytes = SlhDsaShake256s::verifying_key_of(&sk);
+        let anchor = TrustAnchor::<SlhDsaShake256s>::from_bytes(&vk_bytes).unwrap();
+        let spec = otp_spec();
+        let bundle = sign::<SlhDsaShake256s>(&sk, &spec).unwrap();
+        let parsed = verify(&bundle, &anchor, EPOCH, 0).unwrap();
+        assert_eq!(parsed.epoch(), EPOCH);
+        assert_eq!(parsed.kem_algorithm(), ALG_INSECURE_TEST);
+        assert_eq!(parsed.kem_public_key().len(), 32);
+    }
+
+    /// Secondary parameter set (Category 1, no longer the anchor). Ignored by
+    /// default; run with `cargo test --release -- --ignored`.
     #[test]
     #[ignore = "SLH-DSA SHAKE-128s is slow in debug; run in release"]
     fn shake128s_sign_verify() {

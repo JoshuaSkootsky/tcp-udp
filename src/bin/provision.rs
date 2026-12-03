@@ -20,7 +20,7 @@ use std::io::{IsTerminal, Write};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use tcp_udp::bundle::{sign as sign_bundle, BundleSpec, PadRef, SignatureScheme, SlhDsaShake128s};
+use tcp_udp::bundle::{sign as sign_bundle, BundleSpec, PadRef, SignatureScheme, SlhDsaShake256s};
 use tcp_udp::kem::{ClassicMcEliece6960119f, Kem};
 use tcp_udp::padfile;
 use tcp_udp::{Direction, Profile};
@@ -96,17 +96,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     println!("generating anchor keypair and signing bundle...");
-    let (anchor_sk, anchor_vk) = SlhDsaShake128s::generate(&mut rng);
+    let (anchor_sk, anchor_vk) = SlhDsaShake256s::generate(&mut rng);
     tcp_udp::write_atomic_sync(
         &dir.join("anchor.sk"),
-        &SlhDsaShake128s::signing_key_to_bytes(&anchor_sk)[..],
+        &SlhDsaShake256s::signing_key_to_bytes(&anchor_sk)[..],
     )?;
     tcp_udp::write_atomic_sync(
         &dir.join("anchor.vk"),
-        &SlhDsaShake128s::verifying_key_to_bytes(&anchor_vk),
+        &SlhDsaShake256s::verifying_key_to_bytes(&anchor_vk),
     )?;
 
-    let bundle = sign_bundle::<SlhDsaShake128s>(&anchor_sk, &spec)?;
+    let bundle = sign_bundle::<SlhDsaShake256s>(&anchor_sk, &spec)?;
     tcp_udp::write_atomic_sync(&dir.join("bundle.otp"), &bundle)?;
 
     // 4. Start from a clean rollback floor and clean ledgers.
@@ -133,7 +133,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  bundle:   {} bytes", bundle.len());
     // The out-of-band identity this peer must compare with the other peer.
     let anchor_fp: [u8; 32] =
-        Sha256::digest(SlhDsaShake128s::verifying_key_to_bytes(&anchor_vk)).into();
+        Sha256::digest(SlhDsaShake256s::verifying_key_to_bytes(&anchor_vk)).into();
     let kem_fp = spec.kem_public_key.fingerprint();
     let code = demo::identity_code(
         &anchor_fp,
@@ -143,6 +143,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         &ba_id,
         &ba_commitment,
         epoch,
+        ClassicMcEliece6960119f::ALGORITHM_ID,
+        SlhDsaShake256s::ALGORITHM_ID,
+        spec.expires_at,
     );
     println!("  verification code:   {code}  (compare this by voice)");
     println!(
@@ -153,24 +156,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  pad A->B commitment: {}", hex::encode(ab_commitment));
     println!("  pad B->A commitment: {}", hex::encode(ba_commitment));
 
-    // Typed-back ceremony: a printed code is trust-on-first-use with an
-    // extra step — the comparison gets skipped exactly when it is
-    // inconvenient, which is when it matters. Require the operator to type
-    // the code back at least once, at the moment it is on screen. This is a
-    // forcing function, not an authentication: the real check is comparing
-    // with the peer before first use, and refusing to send on mismatch.
+    // The verification state lives in the artifact, not in a log line, so an
+    // automation run that skips the comparison cannot quietly degrade into
+    // trust-on-first-use: anything downstream can see that no human confirmed
+    // the identity anchor.
+    tcp_udp::write_atomic_sync(&dir.join("identity.state"), b"unverified")?;
+
+    // Typed-back ceremony. The rule must be specific: the operator types the
+    // code from the PEER's screen, not this one — transcribing the local
+    // output verifies nothing but copying ability. On a mismatch the typed
+    // value differs from the local code, which is exactly the substitution
+    // signal the ceremony exists to catch. Copy-paste defeats the ritual;
+    // read the peer's screen aloud instead.
     if std::io::stdin().is_terminal() {
         let mut typed = String::new();
-        print!("\ntype the verification code back to confirm you recorded it: ");
+        print!("\ntype the verification code shown on the PEER's machine (read it aloud; do not paste): ");
         std::io::stdout().flush()?;
         std::io::stdin().read_line(&mut typed)?;
         let typed = typed.trim().replace(['-'], "").to_lowercase();
         let expected = code.replace(['-', ' '], "").to_lowercase();
         if typed == expected {
-            println!("confirmed. Compare this code with your peer before first use; refuse to send on mismatch.");
+            let state = format!("peer-verified {}", demo::now());
+            tcp_udp::write_atomic_sync(&dir.join("identity.state"), state.as_bytes())?;
+            println!(
+                "confirmed against the peer. The identity state is recorded as peer-verified."
+            );
+            println!(
+                "refuse to send on any future mismatch, and re-compare on every re-provision."
+            );
         } else {
-            eprintln!("code mismatch — the provisioning is complete but unconfirmed.");
-            eprintln!("run the peer comparison against the full identity block before first use.");
+            eprintln!("code mismatch — the code on the peer's machine is not this machine's code.");
+            eprintln!(
+                "this is the substitution signal the ceremony exists to catch: refuse to send,"
+            );
+            eprintln!("re-provision both sides from a trusted source, and compare again.");
             std::process::exit(3);
         }
     } else {

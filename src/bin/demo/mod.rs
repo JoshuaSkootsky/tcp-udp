@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use tcp_udp::bundle::{verify as verify_bundle, SlhDsaShake128s, TrustAnchor, VerifiedBundle};
+use tcp_udp::bundle::{
+    verify as verify_bundle, SignatureScheme, SlhDsaShake256s, TrustAnchor, VerifiedBundle,
+};
 use tcp_udp::padfile;
 use tcp_udp::{CounterMode, Direction, Pad, PadMeta};
 
@@ -69,7 +71,7 @@ fn io_error(message: &str) -> Box<dyn Error> {
 /// rejects an older bundle.
 pub fn load_verified_bundle(dir: &Path) -> Result<VerifiedBundle, Box<dyn Error>> {
     let anchor_bytes = fs::read(dir.join("anchor.vk"))?;
-    let anchor = TrustAnchor::<SlhDsaShake128s>::from_bytes(&anchor_bytes)?;
+    let anchor = TrustAnchor::<SlhDsaShake256s>::from_bytes(&anchor_bytes)?;
 
     let min_epoch = read_epoch_floor(dir)?;
     let bundle_bytes = fs::read(dir.join("bundle.otp"))?;
@@ -108,14 +110,22 @@ pub fn load_auth_secret(dir: &Path) -> Result<[u8; 32], Box<dyn Error>> {
 }
 
 /// Short human-comparable verification code for the identity block: the first
-/// four bytes of SHA-256 over the block's binding fields, printed as eight
-/// hex characters in two groups.
+/// eight bytes of SHA-256 over the block's binding fields, printed as
+/// sixteen hex characters in four groups.
+///
+/// The preimage deliberately includes the **algorithm ids and expiry**, not
+/// just the fingerprints: a code derived from a subset would stay stable
+/// while an attacker swapped the suite line, and the honest suite reporting
+/// would become the thing swapped out from under it. The signature algorithm
+/// is also pinned by the loader's anchor type and the KEM algorithm by the
+/// handshake check, but the code must not be the one place a downgrade is
+/// invisible.
 ///
 /// Collision bound: an attacker substituting their own self-consistent,
 /// validly signed bundle matches the victim's code by chance with
-/// probability 2^-32. The full block is printed alongside for exact
-/// comparison; the code exists because humans compare eight characters
-/// reliably and two hundred hex characters unreliably.
+/// probability 2^-64, and offline grinding for a matching bundle costs 2^64
+/// hash evaluations. The full block is printed alongside for exact
+/// comparison; the code is an accelerator, never the check.
 #[allow(clippy::too_many_arguments)]
 pub fn identity_code(
     anchor_fingerprint: &[u8; 32],
@@ -125,6 +135,9 @@ pub fn identity_code(
     ba_id: &[u8; 16],
     ba_commitment: &[u8; 32],
     epoch: u64,
+    kem_algorithm: u16,
+    sig_algorithm: u16,
+    expires_at: u64,
 ) -> String {
     let mut h = Sha256::new();
     h.update(anchor_fingerprint);
@@ -134,6 +147,9 @@ pub fn identity_code(
     h.update(ba_id);
     h.update(ba_commitment);
     h.update(epoch.to_be_bytes());
+    h.update(kem_algorithm.to_be_bytes());
+    h.update(sig_algorithm.to_be_bytes());
+    h.update(expires_at.to_be_bytes());
     let digest: [u8; 32] = h.finalize().into();
     // Eight bytes: a 32-bit code is a collision bound (2^-32 per attempt),
     // but the real attack is offline grinding — a malicious bundle whose
@@ -169,7 +185,7 @@ pub fn print_identity(
     bundle: &VerifiedBundle,
     counter_mode: CounterMode,
 ) -> Result<(), Box<dyn Error>> {
-    let anchor = TrustAnchor::<SlhDsaShake128s>::from_bytes(&fs::read(dir.join("anchor.vk"))?)?;
+    let anchor = TrustAnchor::<SlhDsaShake256s>::from_bytes(&fs::read(dir.join("anchor.vk"))?)?;
     let anchor_fp = anchor.fingerprint();
     let kem_fp = bundle.kem_public_key().fingerprint();
     let code = identity_code(
@@ -180,9 +196,23 @@ pub fn print_identity(
         &bundle.pad_ba().id,
         &bundle.pad_ba().commitment,
         bundle.epoch(),
+        bundle.kem_algorithm(),
+        SlhDsaShake256s::ALGORITHM_ID,
+        bundle.expires_at(),
     );
+    // The verification state lives in the artifact, not in a log line: an
+    // unconfirmed identity anchor is visible to anything downstream, so the
+    // non-TTY automation skip cannot quietly degrade into trust-on-first-use.
+    let verified = fs::read_to_string(dir.join("identity.state"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unverified".to_string());
     println!("identity (compare with peer, refuse to send on mismatch):");
     println!("  verification code:  {code}  (compare this by voice)");
+    if verified == "unverified" {
+        println!("  peer comparison:    UNVERIFIED — no human comparison recorded; refuse to send until compared");
+    } else {
+        println!("  peer comparison:    {verified}");
+    }
     println!("  anchor fingerprint:  {}", hex::encode(anchor_fp));
     println!("  KEM key fingerprint: {}", hex::encode(kem_fp));
     println!("  pad A->B id:         {}", hex::encode(bundle.pad_ab().id));
@@ -202,7 +232,7 @@ pub fn print_identity(
     // Parameter sets and security-level provenance are stated so the
     // comparison against any mandated suite (e.g. CNSA 2.0) is decidable
     // rather than rhetorical.
-    println!("  suite:               KEM=Classic McEliece mceliece6960119f (Cat 5 per round-4 submission table; contested estimates — see KEM status) | sig=SLH-DSA-SHAKE-128s (FIPS 205, Cat 1) | AEAD=AES-256-GCM | KDF=KMAC256 + HKDF-SHA256 | hybrid=no (recorded non-decision)");
+    println!("  suite:               KEM=Classic McEliece mceliece6960119f (Cat 5 per round-4 submission table; contested estimates — see KEM status) | sig=SLH-DSA-SHAKE-256s (FIPS 205, Cat 5) | AEAD=AES-256-GCM | KDF=KMAC256 + HKDF-SHA256 | hybrid=no (recorded non-decision) | composite: Cat 5");
     match counter_mode {
         CounterMode::HardwareFloor => {
             println!("  counter:             hardware floor (rollback-resistant)");
@@ -217,6 +247,18 @@ pub fn print_identity(
         }
     }
     Ok(())
+}
+
+/// Whether a human peer comparison has been recorded in `identity.state`.
+///
+/// The state lives in the artifact rather than a log line precisely so an
+/// automation run that skips the typed-back ceremony cannot quietly degrade
+/// into trust-on-first-use: the initiator can refuse — or at minimum warn
+/// loudly — before the first frame, where the substitution would happen.
+pub fn identity_verified(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("identity.state"))
+        .map(|s| s.trim().starts_with("peer-verified"))
+        .unwrap_or(false)
 }
 
 /// Per-role ledger path. Server and client must not share ledger files: each

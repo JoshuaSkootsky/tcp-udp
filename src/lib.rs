@@ -27,7 +27,7 @@ pub mod padsource;
 
 pub use bundle::{
     sign as sign_bundle, verify as verify_bundle, BundleError, BundleSpec, PadRef, SignatureScheme,
-    SlhDsaShake128f, SlhDsaShake128s, TrustAnchor, VerifiedBundle,
+    SlhDsaShake128f, SlhDsaShake128s, SlhDsaShake256s, TrustAnchor, VerifiedBundle,
 };
 pub use entropy::EntropySource;
 pub use fsutil::{write_atomic_sync, write_sync};

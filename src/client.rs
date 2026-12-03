@@ -43,6 +43,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.connect(SERVER_ADDR).await?;
     demo::print_identity(&dir, &bundle, ledger_ab.counter_mode())?;
+    if !demo::identity_verified(&dir) {
+        eprintln!("WARNING: identity is UNVERIFIED — no human comparison with the peer has been recorded.");
+        eprintln!("         Sending anyway is trust-on-first-use. Compare verification codes out of band and");
+        eprintln!("         re-run provision on a terminal to record the comparison, then refuse on mismatch.");
+    }
     println!("client started; peer {SERVER_ADDR}");
 
     let kem = ClassicMcEliece6960119f;

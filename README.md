@@ -224,6 +224,8 @@ from any integrity failure is a fresh signed bundle and a fresh pad pair.
 | Supply exhaustion | **Defended** — fail-closed before any claim; budget and quote visible in advance | `exhaustion_refuses_before_touching_the_ledger`, `budget_and_quote_agree_by_exactly_one_frame` |
 | Concurrent double-claim | **Unrepresentable** — `PadSource` is `Send` but not `Sync`, so threads must serialize through a lock; a lock is provably sufficient | `concurrent_claims_land_exactly_at_capacity` |
 | Timing / traffic analysis | **Not defended** — send cadence and direction are observable by design; shape protection belongs above this layer | — (documented, no test can prove a negative) |
+| Single-asset compromise (pad alone, AEAD alone, ledger alone) | **Survivable by construction** — each alone yields no plaintext; the system has two independent single points of failure rather than one, and the operational threat model is *prevent the conjunction*: pad transport and pad-at-rest are the two operations that matter, which is why the two assets live in different trust domains | `wrong_pad_fails_auth` (AEAD holds, wrong pad), `forged_frame_burns_zero_pad` (pad intact, forgery refused) |
+| Conjunction compromise (pad **and** AEAD master) | **Not defended** — total, retroactive, and covers recorded traffic. By design: layered defense makes the attacker's job a conjunction; no layer claims to cover the case where every other layer also falls | — |
 
 ### Malleability: what the pad does not do
 
@@ -247,7 +249,7 @@ The malleability tests are on the books: `forged_frame_burns_zero_pad`,
 `tampered_header_fails_auth`, `tampered_offset_fails_auth`,
 `flipped_ciphertext_byte_fails_authentication`.
 
-### The composition is hybrid — state it precisely
+### The composition is hybrid — and harvest-now-decrypt-later is what it answers
 
 Pad-then-AEAD means an attacker must defeat **both** layers to read a
 plaintext: an AEAD break yields only `plaintext ⊕ pad` (plus the frame's own
@@ -258,9 +260,11 @@ is:
 * **Confidentiality holds if *either* layer holds.** It is bounded by the
   pad — information-theoretic, conditional on pad secrecy and uniqueness —
   even under total AEAD compromise. A frame recorded today stays secret even
-  if every computational assumption in the handshake falls in twenty years;
-  that is the exact "harvest now, decrypt later" threat the pad exists to
-  answer.
+  if every computational assumption in the handshake falls in twenty years.
+  **Harvest now, decrypt later survives the layer that is breakable and dies
+  on the layer that isn't — that, stated plainly, is the reason the pad
+  exists at all.** The AEAD is there so the pad's guarantee is not squandered
+  on forgeries, not so the pad can be skipped.
 * **Authentication holds only if the AEAD master holds.** It is
   computational, full stop. Nothing here is information-theoretically
   authenticated, and no document should say so.
@@ -274,12 +278,14 @@ to relax:
   The budget and quote exist so operators can see that shelf life shrinking.
 * **Pad rewind is not merely hedge damage.** Under an intact AEAD, reuse
   weakens things confusingly; under a broken AEAD it is the classic
-  two-time-pad, `C1 ⊕ C2 = P1 ⊕ P2`. And one thing the pad does *not* cover:
-  GCM nonce reuse permits forgery **regardless of what the plaintexts are** —
-  the pad makes nothing about authenticity safe. That is why the nonce is a
-  pure function of session and frame position, never random
-  (`HKDF(nonce_key, session_id ‖ counter)`), why distinct handshakes cannot
-  share a session id, and why the counters cannot wrap within a pad.
+  two-time-pad, `C1 ⊕ C2 = P1 ⊕ P2`. Rewind also collapses the independence
+  from the other direction: it makes the pad do double duty, which is why
+  D1 is a confidentiality property, not hygiene. And one thing the pad does
+  *not* cover: GCM nonce reuse permits forgery **regardless of what the
+  plaintexts are** — the pad makes nothing about authenticity safe. That is
+  why the nonce is a pure function of session and frame position, never
+  random (`HKDF(nonce_key, session_id ‖ counter)`), why distinct handshakes
+  cannot share a session id, and why the counters cannot wrap within a pad.
 
 ### Reference acceptance policy
 
@@ -462,7 +468,12 @@ These are the reasons the project is not deployable yet, in priority order:
   compromised position, and it would remove the humans from the loop at
   precisely the moment their comparison is the only thing standing between
   the deployment and a substituted pad pair. Rotation is annoying by
-  design; the annoyance is the authentication.
+  design; the annoyance is the authentication. And the re-provisioning drill
+  has one number that decides whether the utility survives a real peer:
+  **time-to-service** — from "pad exhausted" to "fresh pad compared and in
+  service." That is the MTTR of the security property; measure it in the
+  drill, because a pad pair that takes a week to rotate is a channel that
+  goes dark for a week no matter how strong its guarantees are.
 * Bundle expiry is enforced when the bundle is loaded. A long-running responder
   that loads once does not re-check expiry per handshake; it must re-verify or
   enforce its own deadline.
@@ -777,6 +788,19 @@ Two facts to hold apart when reading coverage of it:
   identity flow is hash-based peer comparison and depends on no PKI. The
   suite line in the identity block exists so an operator can verify that
   claim at runtime rather than trust this paragraph.
+* **Secure and non-conformant are different claims, and we state which one
+  we are.** This system is **not CNSA 2.0-conformant**: CNSA 2.0 permits
+  ML-KEM-1024 and ML-DSA-87 as general-purpose algorithms, and a code-based
+  KEM with hash-based signatures sits outside that list while sitting inside
+  the security argument. Even the signature is SHAKE-128s (Category 1), not
+  the Category-5 parameters CNSA 2.0 mandates. The security argument for the
+  chosen primitives — and the BSI caution against the KEM — is the "KEM
+  status" section above, and the migration path if conformance becomes a
+  requirement is deliberately cheap: the manifest carries the KEM and
+  signature algorithm ids as parser-checked fields, both backends sit behind
+  their traits, and the conformance suite (roadmap item 6) is what proves a
+  swap is a configuration change. What must never happen is a compliance
+  review reading silence as an oversight.
 
 **The one instruction that genuinely lands on us is pad transport.** The pad
 bytes are the confidentiality layer; a pad delivery recorded today over a
@@ -825,20 +849,24 @@ key, KEM secret key, pads, and ledgers live on separate hosts with appropriate
 file permissions. The source-address check in the demo is not authentication.
 
 **The identity step is a verb, not an accessor.** Both binaries print an
-identity block at startup — an eight-character **verification code** first
-(compare that by voice; a substituted bundle matches it by chance with
-probability 2^-32), then the anchor fingerprint, KEM key fingerprint, both
-pad ids and commitments, the epoch, the algorithm suite, and the counter
-mode — and `provision` prints the same block once. In a real deployment the
-two operators compare the code out of band (phone, in person) and **refuse
-to send on any mismatch**, falling back to the full block for an exact
-comparison. The SLH-DSA signature makes the software refuse a tampered
-bundle, but a signature cannot tell you that you were handed the attacker's
-*legitimate* bundle in the first place; only comparison with the peer can.
-Pad exchange is where real OTP deployments get owned, and this
-print-compare-refuse flow is the mitigation. The counter-mode line is the
-roadmap's "emit your rollback guarantee at startup" policy made visible:
-the demo prints `file-backed (DEGRADED)` until the D1 floor lands.
+identity block at startup — a sixteen-character **verification code** in four
+groups (compare that by voice; a substituted bundle matches it by chance with
+probability 2^-64, and offline grinding for a matching malicious bundle costs
+2^64 hash evaluations), then the anchor fingerprint, KEM key fingerprint,
+both pad ids and commitments, the epoch, the algorithm suite with parameter
+sets, and the counter mode — and `provision` prints the same block once and
+**requires the operator to type the code back** before exiting successfully
+(skipped with a warning when not run on a terminal, for automation). The
+typed-back check is a forcing function, not an authentication: the real
+check is comparing the code with the peer and **refusing to send on any
+mismatch**, with the full block for exact comparison. The SLH-DSA signature
+makes the software refuse a tampered bundle, but a signature cannot tell you
+that you were handed the attacker's *legitimate* bundle in the first place;
+only comparison with the peer can. Pad exchange is where real OTP deployments
+get owned, and this print-compare-refuse flow is the mitigation. The
+counter-mode line is the roadmap's "emit your rollback guarantee at startup"
+policy made visible: the demo prints `file-backed (DEGRADED)` until the D1
+floor lands.
 
 `provision` writes:
 

@@ -584,8 +584,18 @@ The order reflects failure cost and reversibility, not novelty:
    > of the counter, never behind it.**
 
    **Advance granularity: per claim, decided now.** The counter advances
-   before **every** claim — for the file-backed mode that is already the
-   implemented behavior, and for hardware it means one NV write per frame.
+   before **every** claim — one **atomic commit** per frame, never a bare
+   write. On the file-backed path that is a full `write_atomic_sync` (temp
+   file, fsync, rename, directory fsync), which is already the implemented
+   behavior; on a TPM it is one NV write, atomic by hardware guarantee —
+   that atomicity is precisely what the hardware buys. Rename atomicity
+   means the counter file always holds the old value or the new value,
+   never a mix, so **no torn-write row is needed**: a torn value reading
+   back as an earlier state cannot occur on either path. The corruption
+   case that *can* occur — a garbage or truncated counter file — is
+   refused by `FileCounter::new` on wrong length, and is asserted by
+   `corrupt_counter_file_is_refused`.
+
    The reason is a correction to an earlier draft of this paragraph, which
    claimed block-reservation batching ("advance the counter by N on
    exhaustion") costs at most N *wasted* ranges after a rollback. That was
@@ -596,9 +606,10 @@ The order reflects failure cost and reversibility, not novelty:
    from the coordinated-rollback case already documented as undetectable.
    An operator would believe the stale-snapshot test caught something it
    could not see. The undetectable rollback window is therefore **zero
-   frames, by design**, and the cost is one durable counter write per frame
+   frames, by design**, and the cost is one atomic commit per frame
    — acceptable because this channel is low-volume by premise (a 64 KiB
-   pad is 64 frames). Hardware endurance math: at one NV write per frame and
+   pad is 64 frames). Hardware endurance math: at one atomic commit
+   per frame and
    a typical ~10^5-write counter lifetime, one NV index covers ~10^5 frames
    per generation; outliving that means a new index plus a new pad
    generation, which the rotation flow already requires anyway. Any future
@@ -677,16 +688,18 @@ The order reflects failure cost and reversibility, not novelty:
      pass on scheduling luck and prove nothing about the ordering
      invariant. **"Advance lands, ledger write does not"** is the safe
      direction: floor ahead of ledger, burn-forward on restart, remaining
-     drops, `burned_by_counter_floor` nonzero, warning once — assert those
-     observables. **"Ledger lands, advance does not"** is the forbidden
+     drops, `burned_by_counter_floor` nonzero, the floor-gap warning — assert
+     those observables. **"Ledger lands, advance does not"** is the forbidden
      direction — ledger behind pad — and must be *unreachable*, not
      merely unobserved: the counter write precedes the ledger write inside
      `claim`, and a failed counter write returns before the ledger is
      persisted, so the ledger can never record an advance the counter did
-     not durably make. The test's value is asserting that unreachability
-     (an attempted ledger-write-first ordering must fail loudly, e.g. by
-     construction or by a failpoint that cannot be scheduled), not
-     observing a burn.
+     not durably make. The test makes that mechanical rather than
+     observational: inject a failure at the counter-write site and assert
+     the ledger file is **byte-for-byte unchanged** afterward. An
+     absence-of-evidence test — waiting for the bad ordering to happen —
+     passes by not failing; a failpoint asserting the ledger was never
+     touched fails loudly the day someone reorders the writes.
 
    **Two semantics, written down so the implementation does not guess:**
 
@@ -696,11 +709,17 @@ The order reflects failure cost and reversibility, not novelty:
      `remaining` decreases as it should, and the snapshot can say *why* it
      dropped: a burn and a send are different events with different
      operator responses, and a bare number cannot tell them apart.
-   * **Burn-forward is idempotent.** Crash mid-burn, restart, re-burn to
-     the same point: no un-retire (there is no such operation), and the
-     warning fires once per startup until the pad is re-provisioned. This
-     is the recovery scan the ledger already performs, restated as a
-     requirement so nobody "fixes" it into statefulness.
+   * **Burn-forward is idempotent, and the warning's statefulness is
+     stated so nobody adds a durable warned-bit.** Crash mid-burn, restart,
+     re-burn to the same point: no un-retire (there is no such operation).
+     The warning is a **process-local flag** — it fires once per startup
+     that observes a floor gap, and because burn-forward repairs the gap,
+     it does not recur on later startups unless rollbacks recur. The
+     durable artifact is the **lifetime burn-forward counter** (1a), which
+     stays nonzero until re-provision resets the generation: that counter,
+     not the warning, is what makes a past rollback visible in the
+     artifact. This is the recovery scan the ledger already performs,
+     restated as a requirement.
 2. **Doc surgery.** Done: the security-category claim is removed from the
    argument position (provenance only), the 2^99–2^742 estimate spread
    replaces it, algorithmic and implementation risk are separated, and the

@@ -118,6 +118,7 @@ pub trait MonotonicCounter: Send {
 /// Refuses to move backwards within a single process; cross-process rollback
 /// is not detectable here. This is the explicitly insecure fallback used by
 /// the demo and tests, not a production counter.
+#[derive(Debug)]
 pub struct FileCounter {
     path: PathBuf,
     value: u64,
@@ -728,6 +729,30 @@ mod tests {
         let mut l = open(&path, [13u8; 16]).unwrap();
         assert!(l.claim(usize::MAX, 1).is_err());
         assert!(l.ranges().is_empty());
+        clean(&path);
+    }
+
+    #[test]
+    fn corrupt_counter_file_is_refused() {
+        // The torn-write question, answered mechanically: rename atomicity
+        // means the counter file is always the old value or the new one,
+        // never a mix, so a torn-earlier state cannot occur. The corruption
+        // case that CAN occur is a garbage or truncated file, and it must
+        // fail closed at load rather than being read as a counter value.
+        let path = temp_path("corrupt_counter");
+        clean(&path);
+        {
+            let mut l = open(&path, [18u8; 16]).unwrap();
+            l.claim(0, 64).unwrap();
+        }
+        // Truncated counter: seven bytes where eight are required.
+        fs::write(file_counter_path(&path), [0u8; 7]).unwrap();
+        let err = FileCounter::new(file_counter_path(&path)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // And through the ledger's own load path, so the whole artifact
+        // fails closed on a corrupt counter, not just the counter type.
+        let err = open(&path, [18u8; 16]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         clean(&path);
     }
 

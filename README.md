@@ -219,7 +219,7 @@ from any integrity failure is a fresh signed bundle and a fresh pad pair.
 | Malleability (bit-flip, header steering) | **Defended** — the GCM tag covers ciphertext and every header field | `forged_frame_burns_zero_pad`, `tampered_header_fails_auth`, `tampered_offset_fails_auth`, `flipped_ciphertext_byte_fails_authentication` |
 | Replay of a valid frame | **Defended** three-deep: spent-range fast path, 64-entry window, ledger overlap | `replay_is_rejected_and_burns_nothing`, `replay_window_rejects_frames_older_than_the_window` |
 | Reordering | **Bounded** — accepted within 64 frames of the highest seen; further delay rejected; total ordering deliberately not provided | `reordered_frames_are_accepted_within_the_window` |
-| Rewind (ledger / snapshot restore) | **Defended within a trust domain** — a third verdict category, named honestly: a rollback the counter can see (pad restored, counter live) is refused; a **coordinated** rollback of pad *and* counter together is indistinguishable from a legitimate earlier state and **no local mechanism can detect it**. That is the boundary of what a file-backed floor can claim, and it is why the counter must live outside the pad's restore domain — different volume, excluded from the pad's backup job, or hardware — and why the TPM floor is the upgrade path. Today's demo keeps pads, ledgers, and counters in one directory: **partial rollback only, from day one**, stated rather than discovered | `rollback_to_an_older_ledger_is_refused`, `interrupted_claim_with_counter_ahead_is_refused`, `deleted_ledger_with_an_advanced_counter_is_refused` |
+| Rewind (ledger / snapshot restore) | **Defended within a trust domain** — a third verdict category, named honestly: a rollback the counter can see (pad restored, counter live) is refused, and because the counter advances **per claim**, the floor never lags the pad — the undetectable rollback window is zero frames; a **coordinated** rollback of pad *and* counter together is indistinguishable from a legitimate earlier state and **no local mechanism can detect it**. That is the boundary of what a file-backed floor can claim, and it is why the counter must live outside the pad's restore domain — different volume, excluded from the pad's backup job, or hardware — and why the TPM floor is the upgrade path. Today's demo keeps pads, ledgers, and counters in one directory: **partial rollback only, from day one**, stated rather than discovered | `rollback_to_an_older_ledger_is_refused`, `interrupted_claim_with_counter_ahead_is_refused`, `deleted_ledger_with_an_advanced_counter_is_refused` |
 | Length leakage | **Bounded** — buckets (64/256/1024) hide the exact length; coarse size and direction remain | `buckets_hide_plaintext_length` |
 | Supply exhaustion | **Defended** — fail-closed before any claim; budget and quote visible in advance | `exhaustion_refuses_before_touching_the_ledger`, `budget_and_quote_agree_by_exactly_one_frame` |
 | Concurrent double-claim | **Unrepresentable** — `PadSource` is `Send` but not `Sync`, so threads must serialize through a lock; a lock is provably sufficient | `concurrent_claims_land_exactly_at_capacity` |
@@ -473,7 +473,17 @@ These are the reasons the project is not deployable yet, in priority order:
   **time-to-service** — from "pad exhausted" to "fresh pad compared and in
   service." That is the MTTR of the security property; measure it in the
   drill, because a pad pair that takes a week to rotate is a channel that
-  goes dark for a week no matter how strong its guarantees are.
+  goes dark for a week no matter how strong its guarantees are. Run the
+  drill against the **separated layout** — counter on a different volume or
+  excluded from the pad's backup job — because measuring it against the
+  demo's shared directory records the ceiling as if it were inherent. And
+  make the second person's confusion the primary deliverable: if the
+  "type the code from the *peer's* machine" instruction or the refusal case
+  is not understood without coaching, the ceremony is the thing to change —
+  cheaper to learn at drill time than from a peer who quietly clicked
+  through. Time-to-service, misread rate, and time-to-convince-a-peer (they
+  have to agree to re-provision, and that is usually the real latency) are
+  the three numbers the drill exists to produce.
 * Bundle expiry is enforced when the bundle is loaded. A long-running responder
   that loads once does not re-check expiry per handshake; it must re-verify or
   enforce its own deadline.
@@ -555,17 +565,31 @@ The order reflects failure cost and reversibility, not novelty:
    > **The counter is a floor; the ledger is detail. The ledger may be ahead
    > of the counter, never behind it.**
 
-   A TPM NV counter cannot be written per pad claim (NV writes are slow and
-   endurance-limited), so it advances in **blocks of N**: reserve a block,
-   cache the current block in the mutable ledger file, advance the counter by
-   N on exhaustion. Everything at or below the counter floor is treated as
-   burned on open, regardless of what a restored ledger file claims. Worst
-   case after a disk-snapshot rollback you *waste* up to N pad ranges; you
-   never *reuse* one. With N = 1024 and a 100k-write NV endurance budget,
-   that is ~10^8 pad ranges per counter lifetime — more than 1024-byte
-   messages will ever need. Acceptance test, written before the hardware
-   exists: restore a snapshot of the ledger while the counter stays live, and
-   assert the pad is burned rather than re-served. Still the only
+   **Advance granularity: per claim, decided now.** The counter advances
+   before **every** claim — for the file-backed mode that is already the
+   implemented behavior, and for hardware it means one NV write per frame.
+   The reason is a correction to an earlier draft of this paragraph, which
+   claimed block-reservation batching ("advance the counter by N on
+   exhaustion") costs at most N *wasted* ranges after a rollback. That was
+   wrong, and the error matters: with batched advance the floor lags the pad
+   by up to N−1 frames, and a restore inside that lag leaves the floor at
+   `k×N`, the restored ledger at `k×N+j`, the truth at `k×N+m` — the free
+   region starts at `j`, so `(j, m)` is **silent reuse**, indistinguishable
+   from the coordinated-rollback case already documented as undetectable.
+   An operator would believe the stale-snapshot test caught something it
+   could not see. The undetectable rollback window is therefore **zero
+   frames, by design**, and the cost is one durable counter write per frame
+   — acceptable because this channel is low-volume by premise (a 64 KiB
+   pad is 64 frames). Hardware endurance math: at one NV write per frame and
+   a typical ~10^5-write counter lifetime, one NV index covers ~10^5 frames
+   per generation; outliving that means a new index plus a new pad
+   generation, which the rotation flow already requires anyway. Any future
+   deployment that truly needs batching must state its window in this
+   document and must have a stale-snapshot test that rolls back *past* the
+   window — otherwise the test passes by accident.
+
+   Everything at or below the counter floor is treated as burned on open,
+   regardless of what a restored ledger file claims. Still the only
    catastrophic failure mode.
 
    The startup rule and its two policy decisions, made now rather than at
@@ -605,6 +629,50 @@ The order reflects failure cost and reversibility, not novelty:
      excluded from the pad's backup job, or hardware. The defense table
      carries this as "defended within a trust domain," the third verdict
      category.
+
+   **Acceptance tests, specified before implementation:**
+
+   * **(a) Partial rollback, caught — against a real directory copy.**
+     Copy the artifact directory with real filesystem operations, consume
+     further, *restore the copy back over the live directory*, restart, and
+     assert the floor catches it, burn-forward-loud fires, and
+     `burned_by_counter_floor` is populated and read by the snapshot. The
+     rollback must be deeper than the advance window (zero frames, so any
+     depth qualifies — but the test must say that, or a future batching
+     change makes it pass by accident). No in-memory simulation: the bug
+     class lives in the copy-and-restore path.
+   * **(b) Coordinated rollback — asserts the *absence* of detection.**
+     Restore pad *and* counter together and assert the system **accepts**
+     the state. This test will look wrong to everyone who reads it later,
+     which is why it carries a comment explaining that it pins the model's
+     boundary, not a failure: the day someone changes the floor and this
+     test fails, the model changed, and that must be loud rather than
+     silent.
+   * **(c) Counter-write durability — the mechanism, one layer down.**
+     "Monotonic" is a claim about crash behavior, and the classic failure
+     is atomic rename without a directory fsync: the advance is lost while
+     the pad's consumption survived — the forbidden direction, ledger
+     behind the pad. The write path already fsyncs the parent directory
+     and propagates its failure (`directory_sync_failure_is_propagated`),
+     and the claim order already makes the forbidden direction unreachable
+     (consume happens only after claim and persist both succeed). D1 keeps
+     those assertions and adds the crash-point case: advance lands, ledger
+     write does not, restart — the mismatch is refused, and the floor is
+     never behind the pad.
+
+   **Two semantics, written down so the implementation does not guess:**
+
+   * **Budget attribution.** `burned_by_counter_floor` is a *diagnostic* —
+     how much of the high-water came from burning rather than use — with
+     burn folded into `high_water` for the remaining calculation. Then
+     `remaining` decreases as it should, and the snapshot can say *why* it
+     dropped: a burn and a send are different events with different
+     operator responses, and a bare number cannot tell them apart.
+   * **Burn-forward is idempotent.** Crash mid-burn, restart, re-burn to
+     the same point: no un-retire (there is no such operation), and the
+     warning fires once per startup until the pad is re-provisioned. This
+     is the recovery scan the ledger already performs, restated as a
+     requirement so nobody "fixes" it into statefulness.
 2. **Doc surgery.** Done: the security-category claim is removed from the
    argument position (provenance only), the 2^99–2^742 estimate spread
    replaces it, algorithmic and implementation risk are separated, and the

@@ -27,11 +27,24 @@ pub fn write_atomic_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write(path, bytes, sync_parent_dir)
 }
 
+/// Temp-file path for an atomic write.
+///
+/// **Same directory as the target, by construction.** `rename(2)` is only
+/// atomic within a filesystem: a temp file on another mount (a `/tmp` on a
+/// different device, a container volume) would make every commit fail with
+/// `EXDEV`, and the system would fail closed permanently while looking like
+/// a working counter. Keeping the temp beside the target pins both to one
+/// mount, which is what makes the "old value or new value, never a mix"
+/// claim true. [`temp_file_shares_the_targets_directory`] asserts it.
+fn temp_path_for(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
 fn atomic_write<F>(path: &Path, bytes: &[u8], sync_dir: F) -> io::Result<()>
 where
     F: FnOnce(&Path) -> io::Result<()>,
 {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let tmp = temp_path_for(path);
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -90,6 +103,20 @@ mod tests {
         write_atomic_sync(&path, b"new-and-longer").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new-and-longer");
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn temp_file_shares_the_targets_directory() {
+        // rename(2) is atomic only within a filesystem. If the temp file
+        // ever moves to another mount (std::env::temp_dir(), a container
+        // volume), every commit fails with EXDEV and the counter looks
+        // broken while actually being cross-device. This test fails loudly
+        // the day someone "cleans up" the temp path to a shared scratch
+        // directory.
+        let nested = PathBuf::from("/var/lib/tcp-udp/ledgers/ab.ledger");
+        assert_eq!(temp_path_for(&nested).parent(), nested.parent());
+        let flat = PathBuf::from("ab.ledger");
+        assert_eq!(temp_path_for(&flat).parent(), flat.parent());
     }
 
     #[test]

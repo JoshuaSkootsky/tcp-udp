@@ -59,11 +59,19 @@ to re-litigate.
 
 ## Open, in order
 
-1. **D1 implementation.** The diff will be reviewed against exactly four
-   things: the restore-set split visible as two named fixtures; the
-   failpoint injection site named in the test; `burned_by_counter_floor`
-   folded into `high_water` so `remaining` drops and the snapshot says why;
-   and the ceiling sentence updated in the same commit as the mechanism.
+1. **D1 implementation.** The diff will be reviewed against exactly five
+   things, in reading order: `burned_by_counter_floor` folded into
+   `high_water` so `remaining` drops and the snapshot names the cause;
+   the restore-set split visible as two named fixtures from one source
+   (restore ledger + pad with the counter held forward → assert
+   detection; restore all three → assert acceptance, with the
+   why-comment); the crash failpoint injected at the counter-write site
+   asserting the ledger is byte-for-byte unchanged; burn-forward
+   idempotent and one-directional — a ledger that *leads* the counter is
+   refused as tampering, never repaired; and the ceiling sentence
+   backend-split (file: same-directory temp, rename atomicity; hardware:
+   vendor guarantee, unverified until a backend cites it) in the same
+   commit as the mechanism.
 2. **The re-provisioning drill**, with a second person booked now
    (schedule-bound, unlike D1): time-to-service, misread rate,
    time-to-convince-a-peer, run against the separated layout, with the

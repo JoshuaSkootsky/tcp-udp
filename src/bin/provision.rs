@@ -128,8 +128,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("generating anchor keypair and signing bundle...");
     let (anchor_sk, anchor_vk) = SlhDsaShake256s::generate(&mut rng);
     // The signing key goes to the operator's chosen path (outside this
-    // directory) or nowhere: the runtime never reads it, and the durable
-    // identity of the anchor is its fingerprint, which both peers compare.
+    // directory) or nowhere. Possession of it mints future bundle
+    // generations, so persisting it beside the pads would make one
+    // exfiltration event yield both the confidentiality asset and the trust
+    // asset; the runtime never reads it, and the durable identity of the
+    // anchor is its fingerprint, which both peers compare.
     if let Some(path) = &signing_key_path {
         tcp_udp::write_atomic_sync(path, &SlhDsaShake256s::signing_key_to_bytes(&anchor_sk)[..])?;
         println!(

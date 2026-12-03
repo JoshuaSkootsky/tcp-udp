@@ -526,9 +526,9 @@ Ranges are retired, never un-retired — a claimed range cannot be handed out
 again by anyone, including after a crash or a restart. The ledger is
 authoritative over the pad files: on load, a session burns to the ledger's
 high-water mark regardless of what a fresh-looking pad would allow. And the
-counter is a floor: the ledger may be ahead of it, never behind it — a state
-where the ledger trails the counter is a rollback (or an interrupted claim)
-and fails closed.
+counter is a floor the ledger may lag but never lead: a lag is an
+interrupted claim, repaired by burn-forward; a lead is unreachable by the
+claim ordering, means tampering, and fails closed.
 
 ### Other limitations
 
@@ -580,21 +580,46 @@ The order reflects failure cost and reversibility, not novelty:
    The design to implement against real hardware is fixed before any
    secure element is chosen:
 
-   > **The counter is a floor; the ledger is detail. The ledger may be ahead
-   > of the counter, never behind it.**
+   > **The counter is a floor; the ledger is detail that may lag it, never
+   > lead it.** A lag is an interrupted claim (the counter advanced, the
+   > ledger write did not land) and is repaired by burn-forward. A lead —
+   > the ledger claiming claims the counter has not durably made — is
+   > unreachable by the claim ordering (counter first, ledger second), so
+   > it means tampering with the root of monotonicity, and it is **refused,
+   > never repaired**. A repair path that accepted a lead would convert the
+   > floor into `max(ledger, counter)` — the restorable ledger would gain
+   > the power to push the floor around, which is a different ceiling than
+   > the one this design ships. *(Corrected for the per-claim era: the
+   > earlier "ledger may be ahead, never behind" was block-era reasoning,
+   > where a coarse counter lagged fine-grained ledger detail. Under
+   > per-claim advance the directions invert.)*
 
    **Advance granularity: per claim, decided now.** The counter advances
    before **every** claim — one **atomic commit** per frame, never a bare
-   write. On the file-backed path that is a full `write_atomic_sync` (temp
-   file, fsync, rename, directory fsync), which is already the implemented
-   behavior; on a TPM it is one NV write, atomic by hardware guarantee —
-   that atomicity is precisely what the hardware buys. Rename atomicity
-   means the counter file always holds the old value or the new value,
-   never a mix, so **no torn-write row is needed**: a torn value reading
-   back as an earlier state cannot occur on either path. The corruption
-   case that *can* occur — a garbage or truncated counter file — is
-   refused by `FileCounter::new` on wrong length, and is asserted by
-   `corrupt_counter_file_is_refused`.
+   write. The ceiling claim is split by backend, because one backend's
+   proof must not cover the other's:
+
+   * **File-backed (asserted, with locations):** the advance is a full
+     `write_atomic_sync` — temp file, fsync, rename, directory fsync.
+     `rename(2)` is atomic only within a filesystem, so the temp file is
+     created **in the target's own directory**
+     (`fsutil::temp_path_for`: `{path}.tmp`), pinning both to one mount —
+     a temp on another mount would make every commit fail with `EXDEV`
+     and the system would fail closed while looking like a working
+     counter. `temp_file_shares_the_targets_directory` asserts it.
+     Rename atomicity then means the counter file always holds the old
+     value or the new value, never a mix, so a torn value reading back
+     as an earlier state cannot occur on this path. The corruption case
+     that *can* occur — a garbage or truncated counter file — is refused
+     by `FileCounter::new` on wrong length, asserted by
+     `corrupt_counter_file_is_refused`.
+   * **Hardware (unverified until a backend exists):** a TPM NV write's
+     atomicity is the **vendor's guarantee, not POSIX's**, and it must be
+     cited from the vendor's specification when a concrete backend
+     lands — the same third-verdict standard as everywhere else. No
+     hardware backend ships today, so this half of the ceiling is
+     honestly marked unverified rather than covered by the file-backed
+     argument.
 
    The reason is a correction to an earlier draft of this paragraph, which
    claimed block-reservation batching ("advance the counter by N on
@@ -701,6 +726,18 @@ The order reflects failure cost and reversibility, not novelty:
      passes by not failing; a failpoint asserting the ledger was never
      touched fails loudly the day someone reorders the writes.
 
+   * **(d) Direction discipline — the dangerous direction is refused, not
+     repaired.** Forge the ledger's stored counter *forward* (ledger claims
+     claims the counter has not durably made) and assert startup **refuses**
+     rather than repairing. The claim ordering — counter first, ledger
+     second, both durable — makes a lead unreachable, so observing one
+     means tampering with the root of monotonicity; a repair path that
+     accepted it would convert the floor into `max(ledger, counter)` and
+     hand the restorable ledger the power to push the floor around.
+     Bonus property worth naming in the test comment: for the file-backed
+     counter, this same check detects rollback of the *counter file alone*
+     — the ledger disagrees with it, and the disagreement is the signal.
+
    **Two semantics, written down so the implementation does not guess:**
 
    * **Budget attribution.** `burned_by_counter_floor` is a *diagnostic* —
@@ -709,10 +746,13 @@ The order reflects failure cost and reversibility, not novelty:
      `remaining` decreases as it should, and the snapshot can say *why* it
      dropped: a burn and a send are different events with different
      operator responses, and a bare number cannot tell them apart.
-   * **Burn-forward is idempotent, and the warning's statefulness is
-     stated so nobody adds a durable warned-bit.** Crash mid-burn, restart,
-     re-burn to the same point: no un-retire (there is no such operation).
-     The warning is a **process-local flag** — it fires once per startup
+   * **Burn-forward is idempotent, one-directional, and its warning's
+     statefulness is stated so nobody adds a durable warned-bit.** Crash
+     mid-burn, restart, re-burn to the same point: no un-retire (there is
+     no such operation). Burn-forward moves the **ledger** up to the
+     floor — it never advances the counter to match a higher ledger; that
+     direction is refused per test (d). The warning is a **process-local
+     flag** — it fires once per startup
      that observes a floor gap, and because burn-forward repairs the gap,
      it does not recur on later startups unless rollbacks recur. The
      durable artifact is the **lifetime burn-forward counter** (1a), which

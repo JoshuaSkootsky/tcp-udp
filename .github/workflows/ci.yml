@@ -29,17 +29,19 @@ jobs:
       - name: Build demo binaries
         run: cargo build --bins
 
-  release-sign:
+  release-invariants:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # SHAKE-128s signing takes minutes in debug, so the anchor KAT is
-      # release-only. This is the test that would catch a broken SLH-DSA
-      # parameter set before provisioning.
-      - name: Release-only SLH-DSA test
+      # Release-only invariants: the SHAKE-256s anchor KAT, the secondary
+      # 128s KAT, and the signing-seed negative test (a real provision run
+      # plus two more). Signing is minutes in debug, so a debug-green CI
+      # proves nothing about these — this job is required, not optional,
+      # and a skipped release job is a red build.
+      - name: Release-only invariants (SLH-DSA KATs, signing-seed test)
         run: cargo test --release -- --ignored
 
   fuzz-build:

@@ -282,6 +282,58 @@ mod tests {
         clean(&path);
     }
 
+    #[test]
+    fn concurrent_claims_land_exactly_at_capacity() {
+        // Concurrency answer: PadSource is Send but not Sync (its counter is
+        // Send-only), so threads must serialize through a lock — and a lock is
+        // sufficient. Four threads each retire sixteen 64-byte ranges through
+        // one Mutex and the ledger lands exactly at capacity: no double-claim,
+        // nothing past the end, the classic off-by-one nowhere to live.
+        use std::sync::{Arc, Mutex};
+        const THREADS: usize = 4;
+        const FRAMES: usize = 16;
+        const FRAME_BYTES: usize = 64;
+        let total = THREADS * FRAMES * FRAME_BYTES;
+
+        let path = temp_path("concurrent");
+        clean(&path);
+        let pad = Pad::from_bytes(vec![0x5A; total], [9u8; 16], Direction::AtoB);
+        let ledger =
+            Ledger::new_insecure_file_counter([9u8; 16], Direction::AtoB, path.clone()).unwrap();
+        let shared = Arc::new(Mutex::new(PadSource::new(pad, ledger).unwrap()));
+
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..FRAMES {
+                    shared
+                        .lock()
+                        .expect("poisoned")
+                        .retire(FRAME_BYTES)
+                        .expect("claim failed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        let s = shared.lock().expect("poisoned");
+        assert_eq!(s.remaining(), 0);
+        assert_eq!(s.offset(), total);
+        assert_eq!(s.high_water(), total);
+        assert_eq!(s.ledger_ranges().len(), THREADS * FRAMES);
+        assert_eq!(s.counter_value(), (THREADS * FRAMES) as u64);
+        // No overlaps ever occurred: every range is distinct and exact.
+        let mut sorted: Vec<_> = s.ledger_ranges().to_vec();
+        sorted.sort_by_key(|r| r.start);
+        for pair in sorted.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "ranges overlap");
+        }
+        clean(&path);
+    }
+
     struct FailingCounter;
     impl MonotonicCounter for FailingCounter {
         fn read(&self) -> u64 {

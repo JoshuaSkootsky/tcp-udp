@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.connect(SERVER_ADDR).await?;
-    demo::print_identity(&dir, &bundle)?;
+    demo::print_identity(&dir, &bundle, ledger_ab.counter_mode())?;
     println!("client started; peer {SERVER_ADDR}");
 
     let kem = ClassicMcEliece6960119f;

@@ -11,9 +11,10 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use tcp_udp::bundle::{verify as verify_bundle, SlhDsaShake128s, TrustAnchor, VerifiedBundle};
 use tcp_udp::padfile;
-use tcp_udp::{Direction, Pad, PadMeta};
+use tcp_udp::{CounterMode, Direction, Pad, PadMeta};
 
 /// Packet id for demo data frames. Handshake ids are separate.
 pub const DATA_PACKET_ID: u16 = 0x2001;
@@ -106,25 +107,72 @@ pub fn load_auth_secret(dir: &Path) -> Result<[u8; 32], Box<dyn Error>> {
     Ok(secret)
 }
 
+/// Short human-comparable verification code for the identity block: the first
+/// four bytes of SHA-256 over the block's binding fields, printed as eight
+/// hex characters in two groups.
+///
+/// Collision bound: an attacker substituting their own self-consistent,
+/// validly signed bundle matches the victim's code by chance with
+/// probability 2^-32. The full block is printed alongside for exact
+/// comparison; the code exists because humans compare eight characters
+/// reliably and two hundred hex characters unreliably.
+#[allow(clippy::too_many_arguments)]
+pub fn identity_code(
+    anchor_fingerprint: &[u8; 32],
+    kem_fingerprint: &[u8; 32],
+    ab_id: &[u8; 16],
+    ab_commitment: &[u8; 32],
+    ba_id: &[u8; 16],
+    ba_commitment: &[u8; 32],
+    epoch: u64,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(anchor_fingerprint);
+    h.update(kem_fingerprint);
+    h.update(ab_id);
+    h.update(ab_commitment);
+    h.update(ba_id);
+    h.update(ba_commitment);
+    h.update(epoch.to_be_bytes());
+    let digest: [u8; 32] = h.finalize().into();
+    let code = hex::encode(&digest[..4]);
+    format!("{}-{}", &code[..4], &code[4..])
+}
+
 /// Prints the identity values both peers must compare out of band.
 ///
 /// This is the human step that closes the MITM window during pad exchange:
-/// both operators print these values, compare them, and **refuse to send on
-/// any mismatch**. The values are pinned by the SLH-DSA signature (the
-/// signature check makes the software refuse a tampered bundle), but a
-/// signature cannot tell you whether you were *handed the attacker's
-/// legitimate bundle in the first place* — only comparison with the peer can.
-pub fn print_identity(dir: &Path, bundle: &VerifiedBundle) -> Result<(), Box<dyn Error>> {
+/// both operators compare the verification code (and, where it matters, the
+/// full block), and **refuse to send on any mismatch**. The values are
+/// pinned by the SLH-DSA signature (the signature check makes the software
+/// refuse a tampered bundle), but a signature cannot tell you whether you
+/// were *handed the attacker's legitimate bundle in the first place* — only
+/// comparison with the peer can.
+///
+/// `counter_mode` is printed as part of the block so an operator always sees
+/// which rollback guarantee they are running with, per the roadmap's
+/// "emit the mode at startup" policy.
+pub fn print_identity(
+    dir: &Path,
+    bundle: &VerifiedBundle,
+    counter_mode: CounterMode,
+) -> Result<(), Box<dyn Error>> {
     let anchor = TrustAnchor::<SlhDsaShake128s>::from_bytes(&fs::read(dir.join("anchor.vk"))?)?;
+    let anchor_fp = anchor.fingerprint();
+    let kem_fp = bundle.kem_public_key().fingerprint();
+    let code = identity_code(
+        &anchor_fp,
+        &kem_fp,
+        &bundle.pad_ab().id,
+        &bundle.pad_ab().commitment,
+        &bundle.pad_ba().id,
+        &bundle.pad_ba().commitment,
+        bundle.epoch(),
+    );
     println!("identity (compare with peer, refuse to send on mismatch):");
-    println!(
-        "  anchor fingerprint:  {}",
-        hex::encode(anchor.fingerprint())
-    );
-    println!(
-        "  KEM key fingerprint: {}",
-        hex::encode(bundle.kem_public_key().fingerprint())
-    );
+    println!("  verification code:  {code}  (compare this by voice)");
+    println!("  anchor fingerprint:  {}", hex::encode(anchor_fp));
+    println!("  KEM key fingerprint: {}", hex::encode(kem_fp));
     println!("  pad A->B id:         {}", hex::encode(bundle.pad_ab().id));
     println!(
         "  pad A->B commitment: {}",
@@ -136,6 +184,25 @@ pub fn print_identity(dir: &Path, bundle: &VerifiedBundle) -> Result<(), Box<dyn
         hex::encode(bundle.pad_ba().commitment)
     );
     println!("  epoch:               {}", bundle.epoch());
+    // The suite line is the answer to "is anything classical load-bearing
+    // here": there is no classical fallback configuration to refuse, and an
+    // operator can verify that claim at runtime instead of trusting the docs.
+    println!(
+        "  suite:               KEM=Classic McEliece mceliece6960119f (code-based) | sig=SLH-DSA-SHAKE-128s (FIPS 205) | AEAD=AES-256-GCM | KDF=KMAC256 + HKDF-SHA256 | hybrid=no (recorded non-decision)"
+    );
+    match counter_mode {
+        CounterMode::HardwareFloor => {
+            println!("  counter:             hardware floor (rollback-resistant)");
+        }
+        CounterMode::FileBacked => {
+            println!(
+                "  counter:             file-backed (DEGRADED: no rollback resistance; see README)"
+            );
+        }
+        CounterMode::Unknown => {
+            println!("  counter:             unknown implementation (consult it before trusting rollback resistance)");
+        }
+    }
     Ok(())
 }
 

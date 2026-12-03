@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     let socket = UdpSocket::bind((LOCAL_HOST, LOCAL_PORT)).await?;
-    demo::print_identity(&dir, &bundle)?;
+    demo::print_identity(&dir, &bundle, ledger_ab.counter_mode())?;
     println!(
         "UDP server listening on {LOCAL_HOST}:{LOCAL_PORT}; profile {:?}, pad {} / {}",
         bundle.profile(),

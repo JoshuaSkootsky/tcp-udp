@@ -131,15 +131,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  epoch:    {epoch}");
     println!("  bundle:   {} bytes", bundle.len());
     // The out-of-band identity this peer must compare with the other peer.
-    let anchor_fp = Sha256::digest(SlhDsaShake128s::verifying_key_to_bytes(&anchor_vk));
+    let anchor_fp: [u8; 32] =
+        Sha256::digest(SlhDsaShake128s::verifying_key_to_bytes(&anchor_vk)).into();
+    let kem_fp = spec.kem_public_key.fingerprint();
+    let code = demo::identity_code(
+        &anchor_fp,
+        &kem_fp,
+        &ab_id,
+        &ab_commitment,
+        &ba_id,
+        &ba_commitment,
+        epoch,
+    );
+    println!("  verification code:   {code}  (compare this by voice)");
     println!(
         "  anchor fingerprint:  {}",
-        hex::encode::<[u8; 32]>(anchor_fp.into())
+        hex::encode::<[u8; 32]>(anchor_fp)
     );
-    println!(
-        "  KEM key fingerprint: {}",
-        hex::encode(spec.kem_public_key.fingerprint())
-    );
+    println!("  KEM key fingerprint: {}", hex::encode(kem_fp));
     println!("  pad A->B commitment: {}", hex::encode(ab_commitment));
     println!("  pad B->A commitment: {}", hex::encode(ba_commitment));
     Ok(())

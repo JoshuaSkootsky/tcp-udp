@@ -15,6 +15,7 @@ mod demo;
 
 use std::error::Error;
 use std::fs;
+use std::io::{IsTerminal, Write};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -151,5 +152,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  KEM key fingerprint: {}", hex::encode(kem_fp));
     println!("  pad A->B commitment: {}", hex::encode(ab_commitment));
     println!("  pad B->A commitment: {}", hex::encode(ba_commitment));
+
+    // Typed-back ceremony: a printed code is trust-on-first-use with an
+    // extra step — the comparison gets skipped exactly when it is
+    // inconvenient, which is when it matters. Require the operator to type
+    // the code back at least once, at the moment it is on screen. This is a
+    // forcing function, not an authentication: the real check is comparing
+    // with the peer before first use, and refusing to send on mismatch.
+    if std::io::stdin().is_terminal() {
+        let mut typed = String::new();
+        print!("\ntype the verification code back to confirm you recorded it: ");
+        std::io::stdout().flush()?;
+        std::io::stdin().read_line(&mut typed)?;
+        let typed = typed.trim().replace(['-'], "").to_lowercase();
+        let expected = code.replace(['-', ' '], "").to_lowercase();
+        if typed == expected {
+            println!("confirmed. Compare this code with your peer before first use; refuse to send on mismatch.");
+        } else {
+            eprintln!("code mismatch — the provisioning is complete but unconfirmed.");
+            eprintln!("run the peer comparison against the full identity block before first use.");
+            std::process::exit(3);
+        }
+    } else {
+        eprintln!("not a terminal; skipping the typed-back confirmation.");
+        eprintln!("you must still compare the verification code with your peer before first use.");
+    }
     Ok(())
 }

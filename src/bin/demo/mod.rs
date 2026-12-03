@@ -135,8 +135,20 @@ pub fn identity_code(
     h.update(ba_commitment);
     h.update(epoch.to_be_bytes());
     let digest: [u8; 32] = h.finalize().into();
-    let code = hex::encode(&digest[..4]);
-    format!("{}-{}", &code[..4], &code[4..])
+    // Eight bytes: a 32-bit code is a collision bound (2^-32 per attempt),
+    // but the real attack is offline grinding — a malicious bundle whose
+    // short code matches is found in ~2^32 hash evaluations, which is
+    // GPU-minutes. 64 bits pushes the grinding cost out of reach, and
+    // sixteen characters in four groups are no harder to read aloud than
+    // eight.
+    let code = hex::encode(&digest[..8]);
+    format!(
+        "{}-{}-{}-{}",
+        &code[..4],
+        &code[4..8],
+        &code[8..12],
+        &code[12..16]
+    )
 }
 
 /// Prints the identity values both peers must compare out of band.
@@ -187,9 +199,10 @@ pub fn print_identity(
     // The suite line is the answer to "is anything classical load-bearing
     // here": there is no classical fallback configuration to refuse, and an
     // operator can verify that claim at runtime instead of trusting the docs.
-    println!(
-        "  suite:               KEM=Classic McEliece mceliece6960119f (code-based) | sig=SLH-DSA-SHAKE-128s (FIPS 205) | AEAD=AES-256-GCM | KDF=KMAC256 + HKDF-SHA256 | hybrid=no (recorded non-decision)"
-    );
+    // Parameter sets and security-level provenance are stated so the
+    // comparison against any mandated suite (e.g. CNSA 2.0) is decidable
+    // rather than rhetorical.
+    println!("  suite:               KEM=Classic McEliece mceliece6960119f (Cat 5 per round-4 submission table; contested estimates — see KEM status) | sig=SLH-DSA-SHAKE-128s (FIPS 205, Cat 1) | AEAD=AES-256-GCM | KDF=KMAC256 + HKDF-SHA256 | hybrid=no (recorded non-decision)");
     match counter_mode {
         CounterMode::HardwareFloor => {
             println!("  counter:             hardware floor (rollback-resistant)");
